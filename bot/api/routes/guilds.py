@@ -1660,11 +1660,8 @@ async def patch_guild_antispamplus(guild_id: int, data: AntiSpamPlusUpdate, bot:
     # Track which kind of update this is
     config_fields = (
         "delete_messages", "delete_delay", "re_limit", "re_window",
-        "re_cooldown", "re_delay", "timeout_duration", "heat_enabled",
-        "heat_threshold", "heat_decay_per_second", "heat_timeout_minutes",
-        "heat_delete_messages", "spam_delete_mode_enabled",
-        "spam_delete_duration_minutes", "raid_trigger_users", "raid_window_seconds",
-        "panic_minutes", "join_gate_enabled", "min_account_age_hours",
+        "re_cooldown", "re_delay", "timeout_duration",
+        "join_gate_enabled", "min_account_age_hours",
         "block_no_avatar", "block_unverified_bots",
     )
     has_config = any(k in payload for k in config_fields)

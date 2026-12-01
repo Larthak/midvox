@@ -84,7 +84,7 @@ const SECTIONS: Section[] = [
       {
         name: "Message Deleter",
         description:
-          "Cleans up spam and raid traffic with duplicate-message limits, heat thresholds, and optional join gates for very new or avatar-less accounts.",
+          "Deletes messages from chosen users or blocked commands and cleans up spam reactions in watched channels, with an optional join gate for very new or avatar-less accounts.",
       },
       {
         name: "Verification",

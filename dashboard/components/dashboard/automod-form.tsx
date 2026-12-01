@@ -2,11 +2,9 @@
 
 import React, { useState } from "react";
 import {
-  Zap,
   Type,
   Link as LinkIcon,
   MessageSquare,
-  UserMinus,
   ShieldAlert,
   Gavel,
   RefreshCcw,
@@ -28,12 +26,10 @@ const PUNISHMENT_OPTIONS = [
 
 // These IDs must match the event names stored by the bot's AutoMod listeners.
 const RULES = [
-  { id: 'Anti spam', name: 'Anti Spam', desc: 'Detects and removes repetitive messages or rapid firing.', icon: Zap },
   { id: 'Anti caps', name: 'Anti Caps', desc: 'Prevents excessive use of uppercase letters.', icon: Type },
   { id: 'Anti link', name: 'Anti Link', desc: 'Blocks unauthorized external links in channels.', icon: LinkIcon },
   { id: 'Anti invites', name: 'Anti Invites', desc: 'Automatically removes Discord server invite links.', icon: MessageSquare },
   { id: 'Anti emoji spam', name: 'Anti Emoji Spam', desc: 'Removes messages that contain excessive emoji spam.', icon: ShieldAlert },
-  { id: 'Anti mass mention', name: 'Anti Mass Mention', desc: 'Protects against mention spam (@everyone, @here).', icon: UserMinus },
 ];
 
 interface AutomodFormProps {

@@ -9,7 +9,6 @@ from collections import defaultdict, deque
 from datetime import timedelta
 from utils.Tools import *
 from utils.mongo import MongoManager, has_valid_mongo_uri
-from utils.security_heat import calculate_message_heat
 
 
 CONFIG_DEFAULTS = {
@@ -20,16 +19,6 @@ CONFIG_DEFAULTS = {
     "re_cooldown": 20,
     "re_delay": 0.35,
     "timeout_duration": 1,
-    "heat_enabled": True,
-    "heat_threshold": 100,
-    "heat_decay_per_second": 6.0,
-    "heat_timeout_minutes": 10,
-    "heat_delete_messages": True,
-    "spam_delete_mode_enabled": False,
-    "spam_delete_duration_minutes": 10,
-    "raid_trigger_users": 3,
-    "raid_window_seconds": 30,
-    "panic_minutes": 10,
     "join_gate_enabled": False,
     "min_account_age_hours": 24,
     "block_no_avatar": False,
@@ -53,24 +42,6 @@ def _doc_to_config(doc):
         "re_cooldown": _int(doc.get("re_cooldown", 20), 20),
         "re_delay": float(doc.get("re_delay", 0.35) or 0.35),
         "timeout_duration": _int(doc.get("timeout_duration", 1), 1),
-        "heat_enabled": bool(doc.get("heat_enabled", True)),
-        "heat_threshold": _int(doc.get("heat_threshold", 100), 100),
-        "heat_decay_per_second": float(
-            doc.get("heat_decay_per_second", 6.0) or 6.0
-        ),
-        "heat_timeout_minutes": _int(
-            doc.get("heat_timeout_minutes", 10), 10
-        ),
-        "heat_delete_messages": bool(doc.get("heat_delete_messages", True)),
-        "spam_delete_mode_enabled": bool(
-            doc.get("spam_delete_mode_enabled", False)
-        ),
-        "spam_delete_duration_minutes": _int(
-            doc.get("spam_delete_duration_minutes", 10), 10
-        ),
-        "raid_trigger_users": _int(doc.get("raid_trigger_users", 3), 3),
-        "raid_window_seconds": _int(doc.get("raid_window_seconds", 30), 30),
-        "panic_minutes": _int(doc.get("panic_minutes", 10), 10),
         "join_gate_enabled": bool(doc.get("join_gate_enabled", False)),
         "min_account_age_hours": _int(
             doc.get("min_account_age_hours", 24), 24
@@ -94,11 +65,6 @@ class AntiSpamPlus(commands.Cog):
         self.user_data = defaultdict(deque)
         self.message_reactions = defaultdict(lambda: defaultdict(int))
         self.cooldown = {}
-        self.heat_state = {}
-        self.spam_delete_until = {}
-        self.channel_activity = {}
-        self.raid_events = defaultdict(deque)
-        self.panic_until = {}
         self.config_cache = {}
         bot.loop.create_task(self._seed_blocked_commands())
         bot.loop.create_task(self._mongo_watch())
@@ -677,143 +643,6 @@ class AntiSpamPlus(commands.Cog):
 
     # ── Listeners ────────────────────────────────────────────────────────
 
-    async def _is_exempt(self, message, config):
-        if message.author.id in {message.guild.owner_id, self.bot.user.id}:
-            return True
-        if str(message.channel.id) in config.get("excluded_channels", []):
-            return True
-        if getattr(message.author, "guild_permissions", None):
-            if message.author.guild_permissions.manage_guild:
-                return True
-        return False
-
-    def _message_heat(self, message, state, now):
-        channel_key = (message.guild.id, message.channel.id)
-        last_channel_activity = self.channel_activity.get(channel_key, now)
-        self.channel_activity[channel_key] = now
-        return calculate_message_heat(
-            message,
-            state,
-            now,
-            inactive_channel=now - last_channel_activity > 900,
-        )
-
-    async def _delete_safely(self, message):
-        try:
-            await message.delete()
-            return "deleted"
-        except discord.NotFound:
-            return "gone"
-        except discord.Forbidden:
-            return "forbidden"
-        except discord.HTTPException as error:
-            if error.status == 429:
-                return "rate_limited"
-            return "failed"
-
-    async def _record_raider(self, guild_id, user_id, config):
-        now = time.monotonic()
-        events = self.raid_events[guild_id]
-        events.append((now, user_id))
-        window = max(5, config["raid_window_seconds"])
-        while events and now - events[0][0] > window:
-            events.popleft()
-        unique_users = {uid for _, uid in events}
-        if len(unique_users) >= max(2, config["raid_trigger_users"]):
-            self.panic_until[guild_id] = now + max(1, config["panic_minutes"]) * 60
-            print(
-                f"[Security] Heat panic enabled for guild {guild_id}: "
-                f"{len(unique_users)} raiders detected",
-                flush=True,
-            )
-
-    async def _delete_during_spam_period(self, message, config):
-        """Delete messages while a confirmed spammer is under suppression.
-
-        The state is memory-only because a suppression period does not need
-        to survive a bot restart. Deletion failures never punish the member.
-        """
-        if not config.get("spam_delete_mode_enabled", False):
-            return False
-        if await self._is_exempt(message, config):
-            return False
-
-        key = (message.guild.id, message.author.id)
-        now = time.monotonic()
-        delete_until = self.spam_delete_until.get(key, 0)
-        if delete_until <= now:
-            self.spam_delete_until.pop(key, None)
-            return False
-
-        result = await self._delete_safely(message)
-        if result == "rate_limited":
-            print(
-                f"[Security] guild={message.guild.id} user={message.author.id} "
-                "delete_rate_limited=true punishment=none",
-                flush=True,
-            )
-        return True
-
-    async def _apply_heat(self, message, config):
-        if not config.get("heat_enabled", True):
-            return False
-        if await self._is_exempt(message, config):
-            return False
-        if message.author.bot and not message.webhook_id:
-            return False
-
-        now = time.monotonic()
-        key = (message.guild.id, message.author.id)
-        state = self.heat_state.setdefault(
-            key,
-            {"heat": 0.0, "updated_at": now, "strikes": 0},
-        )
-        elapsed = max(0.0, now - state["updated_at"])
-        if elapsed > 900:
-            state["strikes"] = 0
-        state["heat"] = max(
-            0.0,
-            state["heat"] - elapsed * max(0.1, config["heat_decay_per_second"]),
-        )
-        added, reasons = self._message_heat(message, state, now)
-        state["heat"] += added
-        state["updated_at"] = now
-
-        panic = self.panic_until.get(message.guild.id, 0) > now
-        threshold = max(30, config["heat_threshold"])
-        effective_threshold = threshold * 0.55 if panic else threshold
-        if state["heat"] < effective_threshold:
-            if config.get("heat_delete_messages") and state["heat"] >= effective_threshold * 0.72:
-                await self._delete_safely(message)
-                return True
-            return False
-
-        state["strikes"] = min(5, state.get("strikes", 0) + 1)
-
-        if config.get("spam_delete_mode_enabled", False):
-            duration = max(1, config["spam_delete_duration_minutes"])
-            self.spam_delete_until[key] = now + duration * 60
-            delete_result = await self._delete_safely(message)
-            action = (
-                "delete_rate_limited=true punishment=none"
-                if delete_result == "rate_limited"
-                else f"delete_period={duration}m"
-            )
-        else:
-            if config.get("heat_delete_messages"):
-                await self._delete_safely(message)
-                action = "trigger_message_deleted=true punishment=none"
-            else:
-                action = "observe_only=true punishment=none"
-        await self._record_raider(message.guild.id, message.author.id, config)
-        state["heat"] = threshold * 0.25
-        print(
-            f"[Security] guild={message.guild.id} user={message.author.id} "
-            f"{action} panic={panic} reasons={reasons}",
-            flush=True,
-        )
-        return True
-
     @commands.Cog.listener()
     async def on_message(self, message):
         try:
@@ -821,17 +650,11 @@ class AntiSpamPlus(commands.Cog):
                 return
 
             config = await self.get_runtime_config(message.guild.id)
-            if await self._delete_during_spam_period(message, config):
-                return
-            if await self._apply_heat(message, config):
-                return
             if not config["delete_messages"]:
                 return
 
             if str(message.channel.id) in config["excluded_channels"]:
                 return
-
-            content = (message.content or "").lower().strip()
 
             if str(message.author.id) not in config["target_users"]:
                 return

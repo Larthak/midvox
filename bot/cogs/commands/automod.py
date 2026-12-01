@@ -33,8 +33,6 @@ class ShowRules(LayoutView):
             "Anti link": "__**Anti Link**__:\n• Takes action if the message contains a link.\n• Server invites, Spotify Music and GIF links are bypassed\n• Default punishment: Mute (7 minutes)",
             "Anti invites": "__**Anti Invites**__:\n• Takes action if the message contains a Discord server invite.\n• Invites from the current server are bypassed\n• Default punishment: Mute (12 minutes)",
             "Anti emoji spam": "__**Anti Emoji Spam**__:\n• Takes action if a message contains more than 5 emojis.\n• Default punishment: Mute (1 minute)",
-            "Anti mass mention": "__**Anti Mass Mention**__:\n• Takes action if a message contains more than 4 mentions.\n• Default punishment: Mute (3 minutes)",
-            "Anti spam": "__**Anti Spam**__:\n• Takes action if more than 5 messages are sent rapidly in a short time.\n• Default punishment: Mute (12 minutes)",
         }
 
         enabled_rules = "\n\n".join([rules[event] for event in self.selected_events if event in rules])
@@ -182,11 +180,9 @@ class Automod(commands.Cog):
             return
 
         events = [
-            "Anti spam",
             "Anti caps",
             "Anti link",
             "Anti invites",
-            "Anti mass mention",
             "Anti emoji spam",
             "Anti NSFW link",
         ]
@@ -310,7 +306,7 @@ class Automod(commands.Cog):
 
         enable_logging_button.callback = enable_logging_callback
 
-        events_text = "\n".join([f"{ENABLE} : {event}" for event in selected_events] + [f"{CROSS}{TICK} : {event}" for event in ["Anti spam", "Anti caps", "Anti link", "Anti invites", "Anti mass mention", "Anti emoji spam", "Anti NSFW link"] if event not in selected_events])
+        events_text = "\n".join([f"{ENABLE} : {event}" for event in selected_events] + [f"{CROSS}{TICK} : {event}" for event in ["Anti caps", "Anti link", "Anti invites", "Anti emoji spam", "Anti NSFW link"] if event not in selected_events])
         view = ShowRules(ctx.author, selected_events, "Automod Enabled Successfully", events_text)
 
         await interaction.edit_original_response(content=None, view=view)

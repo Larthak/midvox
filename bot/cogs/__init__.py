@@ -140,11 +140,9 @@ from .antinuke.antiwebhookcr import AntiWebhookCreate
 from .antinuke.antiwebhookdl import AntiWebhookDelete
 
 ############ AUTOMOD ############
-from .automod.antispam import AntiSpam
 from .automod.anticaps import AntiCaps
 from .automod.antilink import AntiLink
 from .automod.anti_invites import AntiInvite
-from .automod.anti_mass_mention import AntiMassMention
 from .automod.anti_emoji_spam import AntiEmojiSpam
 
 
@@ -175,7 +173,7 @@ async def setup(bot: midvox):
         AntiChannelCreate, AntiChannelDelete, AntiChannelUpdate, AntiEveryone, AntiGuildUpdate,
         AntiIntegration, AntiKick, AntiPrune, AntiRoleCreate, AntiRoleDelete,
         AntiRoleUpdate, AntiWebhookUpdate, AntiWebhookCreate,
-        AntiWebhookDelete, AntiSpam, AntiCaps, AntiLink, AntiInvite, AntiMassMention, Stats, Status, NoPrefix, AutoReaction, AutoReactListener, Mute, Unmute, Lock, Unlock, Hide, Unhide, Warn, Role, Message, Moderation, TopCheck, Snipe, Global, QR, VanityRoles, ReactionRoles, Messages, TranslateCog, FastGreet, Jail, inviteTracker,Counting,AI
+        AntiWebhookDelete, AntiCaps, AntiLink, AntiInvite, Stats, Status, NoPrefix, AutoReaction, AutoReactListener, Mute, Unmute, Lock, Unlock, Hide, Unhide, Warn, Role, Message, Moderation, TopCheck, Snipe, Global, QR, VanityRoles, ReactionRoles, Messages, TranslateCog, FastGreet, Jail, inviteTracker,Counting,AI
     ]
 
 
@@ -321,11 +319,9 @@ async def setup(bot: midvox):
   #await bot.add_cog(AntiUnban(bot))
 
 
-  await bot.add_cog(AntiSpam(bot))
   await bot.add_cog(AntiCaps(bot))
   await bot.add_cog(AntiInvite(bot))
   await bot.add_cog(AntiLink(bot))
-  await bot.add_cog(AntiMassMention(bot))
   await bot.add_cog(AntiEmojiSpam(bot))
 
 

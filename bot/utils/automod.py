@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 AUTOMOD_EVENTS = (
-    "Anti spam",
     "Anti caps",
     "Anti link",
     "Anti invites",
     "Anti emoji spam",
-    "Anti mass mention",
 )
 
 PUNISHMENTS = ("delete", "warn", "mute")
