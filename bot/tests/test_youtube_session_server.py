@@ -65,6 +65,38 @@ class YouTubeSessionServerTests(unittest.TestCase):
         self.assertEqual(second["poToken"], "two")
         self.assertEqual(mint.call_count, 2)
 
+    def test_cobalt_request_inherits_the_sidecar_proxy(self):
+        # Cobalt sends no body, so it must mint on the sidecar's WARP egress.
+        with patch.object(SERVER, "PROXY", "http://127.0.0.1:33211"):
+            self.assertEqual(
+                SERVER.request_proxy({}), "http://127.0.0.1:33211"
+            )
+
+    def test_yt_dlp_direct_request_mints_a_direct_token(self):
+        # The bgutil plugin always sends the proxy it will use; null means the
+        # request goes out directly, so the token must be minted directly too.
+        with patch.object(SERVER, "PROXY", "http://127.0.0.1:33211"):
+            self.assertEqual(
+                SERVER.request_proxy({"content_binding": "video", "proxy": None}),
+                "",
+            )
+
+    def test_yt_dlp_proxied_request_mints_on_the_same_proxy(self):
+        proxy = "http://127.0.0.1:33211"
+        self.assertEqual(
+            SERVER.request_proxy({"content_binding": "video", "proxy": proxy}),
+            proxy,
+        )
+
+    def test_serve_from_request_passes_the_egress_to_the_minter(self):
+        handler = object.__new__(SERVER.Handler)
+        with patch.object(
+            handler, "_body",
+            return_value={"content_binding": "video", "proxy": None},
+        ), patch.object(handler, "_serve") as serve:
+            handler._serve_from_request(False)
+        serve.assert_called_once_with(False, "video", "")
+
 
 if __name__ == "__main__":
     unittest.main()

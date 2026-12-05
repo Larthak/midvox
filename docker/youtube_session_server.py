@@ -106,6 +106,20 @@ def session(binding="", proxy=PROXY, force=False):
         return value
 
 
+def request_proxy(data):
+    """Pick the egress used to mint a token for a request.
+
+    Cobalt sends no proxy and must inherit the sidecar's WARP egress. yt-dlp
+    always sends the proxy it will use (``null`` when direct), so its token is
+    minted through exactly the same egress and cannot be rejected as bound to
+    the wrong IP.
+    """
+    if "proxy" not in data:
+        return PROXY
+    proxy = data.get("proxy")
+    return proxy if isinstance(proxy, str) else ""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         return
@@ -158,11 +172,10 @@ class Handler(BaseHTTPRequestHandler):
         binding = data.get("content_binding") or ""
         if not isinstance(binding, str):
             binding = ""
-        # yt-dlp explicitly sends a null proxy when it wants a direct request.
-        # Cobalt sends no body, so it inherits the sidecar's configured proxy.
-        proxy = data["proxy"] if "proxy" in data else PROXY
-        if not isinstance(proxy, str):
-            proxy = ""
+        # Cobalt sends no body and inherits the sidecar's configured proxy.
+        # yt-dlp sends the proxy it uses (null for direct), keeping the token
+        # bound to the same egress as the request.
+        proxy = request_proxy(data)
         self._serve(force or bool(data.get("bypass_cache")), binding, proxy)
 
     def _serve(self, force, binding="", proxy=PROXY):

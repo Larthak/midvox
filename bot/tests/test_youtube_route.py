@@ -80,6 +80,7 @@ class YouTubeRouteTests(unittest.TestCase):
         with patch.dict(os.environ, {
             "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
             "MEDIA_SOURCE_MAX_BYTES": "104857600",
+            "COBALT_PROXY_URL": "",
         }):
             result = self.download()
         self.assertEqual(result, (self.path, None))
@@ -96,6 +97,21 @@ class YouTubeRouteTests(unittest.TestCase):
         self.assertIn("avc1", first["format"])
         self.assertEqual(first["max_filesize"], 104857600)
         self.assertTrue(first["overwrites"])
+        self.assertNotIn("proxy", first)
+
+    def test_yt_dlp_uses_the_warp_egress_when_configured(self):
+        proxy = "http://127.0.0.1:33211"
+        with patch.dict(os.environ, {
+            "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
+            "COBALT_PROXY_URL": proxy,
+        }):
+            result = self.download()
+        self.assertEqual(result, (self.path, None))
+        self.assertTrue(FakeYoutubeDL.calls)
+        for options in FakeYoutubeDL.calls:
+            # The PoToken server mints on the same proxy, so YouTube sees a
+            # token bound to the egress that fetched the video.
+            self.assertEqual(options.get("proxy"), proxy)
 
 
 if __name__ == "__main__":
