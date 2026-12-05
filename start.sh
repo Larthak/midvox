@@ -74,6 +74,27 @@ export API_ENABLED=true
 export API_PORT=5001
 ROOT="$(pwd)"
 
+# Reduced-memory mode for 512 MB instances. The resident local Cobalt runtime
+# is the largest consumer, so low-memory mode leaves it off and lets yt-dlp (or
+# a configured hosted Cobalt provider) handle downloads. The dashboard heap is
+# capped and the optional bump worker stays off unless explicitly enabled.
+LOW_MEMORY="${MIDVOX_LOW_MEMORY:-${LOW_MEMORY:-0}}"
+export MIDVOX_LOW_MEMORY="$LOW_MEMORY"
+if [ "$LOW_MEMORY" = "1" ]; then
+  if [ "${COBALT_ENABLED:-0}" != "1" ]; then
+    export COBALT_DISABLED=1
+  fi
+  export MEDIA_DISABLE_COMPRESSION="${MEDIA_DISABLE_COMPRESSION:-1}"
+  export MEDIA_SOURCE_MAX_BYTES="${MEDIA_SOURCE_MAX_BYTES:-9500000}"
+  export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+  # Cap the Node runtime that yt-dlp spawns for YouTube's JS challenges. The
+  # dashboard and Cobalt set their own NODE_OPTIONS inline, so this only
+  # bounds the transient yt-dlp helper.
+  export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=128}"
+  export DASHBOARD_NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=96}"
+  echo "Low-memory mode: local Cobalt, compression, and the bump worker are off by default."
+fi
+
 # Run the optional bump worker independently. Its own bounded validation and
 # reconnect handling cannot delay the main bot, dashboard, or downloader.
 export USER_DESKTOP_READY_FILE=/tmp/midvox-user-desktop-ready
@@ -83,22 +104,26 @@ BUMP_PID=""
 # Restore encrypted owner logins before starting the optional account worker.
 export COOKIE_PATH=/tmp/midvox-youtube-cookies.json
 timeout 40s python /opt/youtube-session/youtube_session_store.py || echo "WARNING: Login restore timed out; continuing startup."
-echo "Starting optional account supervisor in the background..."
-(
-  cd "$ROOT/bot" || exit 1
-  while true; do
-    python bump_sidecar.py 2>&1 | tee "$ROOT/bump.log"
-    sidecar_exit=${PIPESTATUS[0]}
-    if [ "$sidecar_exit" = "78" ]; then
-      echo "WARNING: Discord account login required; use Admin Panel > Discord login or update USER_TOKEN. Main services remain running." >&2
-      sleep 60
-    else
-      echo "WARNING: Optional account worker exited ($sidecar_exit); retrying in 5s." >&2
-      sleep 5
-    fi
-  done
-) &
-BUMP_PID=$!
+if [ "$LOW_MEMORY" = "1" ] && [ "${BUMP_ENABLED:-0}" != "1" ]; then
+  echo "Low-memory mode: optional account worker disabled (set BUMP_ENABLED=1 to run it)."
+else
+  echo "Starting optional account supervisor in the background..."
+  (
+    cd "$ROOT/bot" || exit 1
+    while true; do
+      python bump_sidecar.py 2>&1 | tee "$ROOT/bump.log"
+      sidecar_exit=${PIPESTATUS[0]}
+      if [ "$sidecar_exit" = "78" ]; then
+        echo "WARNING: Discord account login required; use Admin Panel > Discord login or update USER_TOKEN. Main services remain running." >&2
+        sleep 60
+      else
+        echo "WARNING: Optional account worker exited ($sidecar_exit); retrying in 5s." >&2
+        sleep 5
+      fi
+    done
+  ) &
+  BUMP_PID=$!
+fi
 
 # Railway's datacenter egress is rejected by YouTube even with valid cookies.
 # Run a userspace Cloudflare WARP tunnel in this same container and expose an
@@ -189,21 +214,39 @@ YT_SESSION_PID=$!
 
 # Validate the JSON fields without logging either secret value.
 YT_SESSION_READY=0
-for i in $(seq 1 90); do
-  if python -c "import json, urllib.request; q=urllib.request.Request('${YOUTUBE_SESSION_SERVER}get_pot', method='POST'); d=json.load(urllib.request.urlopen(q, timeout=2)); assert len(d.get('poToken',d.get('potoken',''))) >= 160 and d.get('contentBinding',d.get('visitor_data'))" >/dev/null 2>&1; then
-    echo "YouTube session token is ready."
-    YT_SESSION_READY=1
-    break
-  fi
-  if ! kill -0 "$YT_SESSION_PID" 2>/dev/null; then
-    echo "WARNING: YouTube session generator exited before producing a token; continuing startup." >&2
-    tail -n 40 "$ROOT/yt-session.log" 2>/dev/null || true
-    break
-  fi
-  sleep 1
-done
+if [ "${COBALT_DISABLED:-0}" = "1" ]; then
+  # Without local Cobalt the default token is unused. yt-dlp mints its own
+  # content-bound token on demand, so only wait for the server version.
+  for i in $(seq 1 30); do
+    if python -c "import urllib.request; urllib.request.urlopen('${YOUTUBE_SESSION_SERVER}ping', timeout=1)" >/dev/null 2>&1; then
+      echo "YouTube session server is ready."
+      YT_SESSION_READY=1
+      break
+    fi
+    if ! kill -0 "$YT_SESSION_PID" 2>/dev/null; then
+      echo "WARNING: YouTube session generator exited; continuing startup." >&2
+      tail -n 40 "$ROOT/yt-session.log" 2>/dev/null || true
+      break
+    fi
+    sleep 1
+  done
+else
+  for i in $(seq 1 90); do
+    if python -c "import json, urllib.request; q=urllib.request.Request('${YOUTUBE_SESSION_SERVER}get_pot', method='POST'); d=json.load(urllib.request.urlopen(q, timeout=2)); assert len(d.get('poToken',d.get('potoken',''))) >= 160 and d.get('contentBinding',d.get('visitor_data'))" >/dev/null 2>&1; then
+      echo "YouTube session token is ready."
+      YT_SESSION_READY=1
+      break
+    fi
+    if ! kill -0 "$YT_SESSION_PID" 2>/dev/null; then
+      echo "WARNING: YouTube session generator exited before producing a token; continuing startup." >&2
+      tail -n 40 "$ROOT/yt-session.log" 2>/dev/null || true
+      break
+    fi
+    sleep 1
+  done
+fi
 if [ "$YT_SESSION_READY" -ne 1 ]; then
-  echo "WARNING: YouTube session token is not ready; Cobalt will load it on a later refresh." >&2
+  echo "WARNING: YouTube session token is not ready; it will be minted on the first download." >&2
   tail -n 40 "$ROOT/yt-session.log" 2>/dev/null || true
 fi
 
@@ -211,7 +254,12 @@ fi
 # stays private and the bot talks to it over loopback; no second Railway
 # service or public Cobalt API key is needed.
 export COBALT_API_URL="http://127.0.0.1:9000"
-if [ ! -f /opt/cobalt/src/cobalt.js ]; then
+RUN_COBALT=1
+if [ "${COBALT_DISABLED:-0}" = "1" ] && [ "${COBALT_ENABLED:-0}" != "1" ]; then
+  RUN_COBALT=0
+  echo "Local Cobalt disabled; YouTube uses yt-dlp and hosted Cobalt."
+fi
+if [ "$RUN_COBALT" = "1" ] && [ ! -f /opt/cobalt/src/cobalt.js ]; then
   echo "FATAL: Cobalt runtime is missing from the image. Railway must build the repository Dockerfile (builder=DOCKERFILE)." >&2
   exit 1
 fi
@@ -222,10 +270,12 @@ export COOKIE_PATH="/tmp/midvox-youtube-cookies.json"
 if [ ! -f "$COOKIE_PATH" ]; then
   (umask 077; printf '{}' > "$COOKIE_PATH")
 fi
-# Cobalt reads cookies only at startup. Add the owner's Instagram session (if
-# configured) before the sidecar starts so Reels can use an authenticated
-# request instead of Instagram's anonymous rate limiter.
-timeout 20s python "$ROOT/bot/cobalt_cookies.py" || echo "WARNING: Instagram cookie handoff failed; continuing startup."
+if [ "$RUN_COBALT" = "1" ]; then
+  # Cobalt reads cookies only at startup. Add the owner's Instagram session (if
+  # configured) before the sidecar starts so Reels can use an authenticated
+  # request instead of Instagram's anonymous rate limiter.
+  timeout 20s python "$ROOT/bot/cobalt_cookies.py" || echo "WARNING: Instagram cookie handoff failed; continuing startup."
+fi
 
 # Keep the owner login sidecar under a supervisor. When it exited silently the
 # dashboard could only report "service unavailable", so log the first failure
@@ -264,47 +314,51 @@ echo "Owner logins available at /dashboard/youtube-login and /dashboard/instagra
 export COBALT_YOUTUBE_CLIENT="${COBALT_YOUTUBE_CLIENT:-IOS}"
 echo "Cobalt YouTube client: $COBALT_YOUTUBE_CLIENT"
 
-echo "Starting local Cobalt sidecar on port 9000..."
-(
-  while true; do
-    cd /opt/cobalt || exit 1
-    if [ -n "${COBALT_PROXY_URL:-}" ]; then
-      export HTTP_PROXY="$COBALT_PROXY_URL"
-      export HTTPS_PROXY="$COBALT_PROXY_URL"
-      export NO_PROXY="127.0.0.1,localhost"
+if [ "$RUN_COBALT" = "1" ]; then
+  echo "Starting local Cobalt sidecar on port 9000..."
+  (
+    while true; do
+      cd /opt/cobalt || exit 1
+      if [ -n "${COBALT_PROXY_URL:-}" ]; then
+        export HTTP_PROXY="$COBALT_PROXY_URL"
+        export HTTPS_PROXY="$COBALT_PROXY_URL"
+        export NO_PROXY="127.0.0.1,localhost"
+      fi
+      # Player parsing can exceed 192 MiB; keep a bounded allowance within the
+      # shared container's 1 GiB budget instead of aborting during extraction.
+      NODE_OPTIONS="${COBALT_NODE_OPTIONS:---max-old-space-size=384}" \
+        API_URL="${COBALT_PUBLIC_URL:-http://127.0.0.1:9000/}" \
+        API_PORT=9000 API_LISTEN_ADDRESS=127.0.0.1 \
+        API_INSTANCE_COUNT=1 API_AUTH_REQUIRED=0 \
+        RATELIMIT_MAX=600 \
+        CUSTOM_INNERTUBE_CLIENT="$COBALT_YOUTUBE_CLIENT" \
+        YOUTUBE_SESSION_SERVER="$YOUTUBE_SESSION_SERVER" \
+        YOUTUBE_SESSION_INNERTUBE_CLIENT="$YOUTUBE_SESSION_INNERTUBE_CLIENT" \
+        bash -c 'echo "$BASHPID" > /tmp/midvox-cobalt.pid; exec node src/cobalt.js' 2>&1 | tee "$ROOT/cobalt.log"
+      echo "WARNING: Cobalt exited (code $?). Restarting in 2s..." >&2
+      sleep 2
+    done
+  ) &
+  COBALT_PID=$!
+  for i in $(seq 1 30); do
+    if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/', timeout=1)" > /dev/null 2>&1; then
+      echo "Cobalt sidecar is ready."
+      break
     fi
-    # Player parsing can exceed 192 MiB; keep a bounded allowance within the
-    # shared container's 1 GiB budget instead of aborting during extraction.
-    NODE_OPTIONS="${COBALT_NODE_OPTIONS:---max-old-space-size=384}" \
-      API_URL="${COBALT_PUBLIC_URL:-http://127.0.0.1:9000/}" \
-      API_PORT=9000 API_LISTEN_ADDRESS=127.0.0.1 \
-      API_INSTANCE_COUNT=1 API_AUTH_REQUIRED=0 \
-      RATELIMIT_MAX=600 \
-      CUSTOM_INNERTUBE_CLIENT="$COBALT_YOUTUBE_CLIENT" \
-      YOUTUBE_SESSION_SERVER="$YOUTUBE_SESSION_SERVER" \
-      YOUTUBE_SESSION_INNERTUBE_CLIENT="$YOUTUBE_SESSION_INNERTUBE_CLIENT" \
-      bash -c 'echo "$BASHPID" > /tmp/midvox-cobalt.pid; exec node src/cobalt.js' 2>&1 | tee "$ROOT/cobalt.log"
-    echo "WARNING: Cobalt exited (code $?). Restarting in 2s..." >&2
-    sleep 2
+    if ! kill -0 "$COBALT_PID" 2>/dev/null; then
+      echo "FATAL: Cobalt sidecar exited. Log tail:"
+      tail -n 30 "$ROOT/cobalt.log" 2>/dev/null || true
+      exit 1
+    fi
+    sleep 1
   done
-) &
-COBALT_PID=$!
-for i in $(seq 1 30); do
-  if python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/', timeout=1)" > /dev/null 2>&1; then
-    echo "Cobalt sidecar is ready."
-    break
-  fi
-  if ! kill -0 "$COBALT_PID" 2>/dev/null; then
-    echo "FATAL: Cobalt sidecar exited. Log tail:"
+  if ! python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/', timeout=2)" > /dev/null 2>&1; then
+    echo "FATAL: Cobalt sidecar did not become ready. Log tail:"
     tail -n 30 "$ROOT/cobalt.log" 2>/dev/null || true
     exit 1
   fi
-  sleep 1
-done
-if ! python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/', timeout=2)" > /dev/null 2>&1; then
-  echo "FATAL: Cobalt sidecar did not become ready. Log tail:"
-  tail -n 30 "$ROOT/cobalt.log" 2>/dev/null || true
-  exit 1
+else
+  COBALT_PID=""
 fi
 
 if [ -n "${TOKEN:-}" ]; then

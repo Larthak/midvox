@@ -56,6 +56,12 @@ class YouTubeRouteTests(unittest.TestCase):
         self.folder.cleanup()
 
     def download(self):
+        self.youtube_calls = []
+
+        def fake_youtube(*_args, **kwargs):
+            self.youtube_calls.append(kwargs)
+            return self.path
+
         namespace = {
             "os": os,
             "tempfile": tempfile,
@@ -63,7 +69,10 @@ class YouTubeRouteTests(unittest.TestCase):
             "youtube_cookie_file": lambda: None,
             "instagram_cookie_file": lambda: None,
             "instagram_credentials": lambda: (None, None),
-            "download_youtube_video": lambda *_a, **_k: self.path,
+            "_env_flag": lambda name: (os.getenv(name) or "").strip().lower() in (
+                "1", "true", "yes", "on",
+            ),
+            "download_youtube_video": fake_youtube,
             "download_fitting_video": lambda *_a, **_k: None,
             "is_valid_video": lambda _path: True,
             "source_cap": source_cap,
@@ -81,6 +90,7 @@ class YouTubeRouteTests(unittest.TestCase):
             "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
             "MEDIA_SOURCE_MAX_BYTES": "104857600",
             "COBALT_PROXY_URL": "",
+            "MIDVOX_LOW_MEMORY": "0",
         }):
             result = self.download()
         self.assertEqual(result, (self.path, None))
@@ -98,12 +108,14 @@ class YouTubeRouteTests(unittest.TestCase):
         self.assertEqual(first["max_filesize"], 104857600)
         self.assertTrue(first["overwrites"])
         self.assertNotIn("proxy", first)
+        self.assertEqual(self.youtube_calls[0]["compress"], True)
 
     def test_yt_dlp_uses_the_warp_egress_when_configured(self):
         proxy = "http://127.0.0.1:33211"
         with patch.dict(os.environ, {
             "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
             "COBALT_PROXY_URL": proxy,
+            "MIDVOX_LOW_MEMORY": "0",
         }):
             result = self.download()
         self.assertEqual(result, (self.path, None))
@@ -112,6 +124,19 @@ class YouTubeRouteTests(unittest.TestCase):
             # The PoToken server mints on the same proxy, so YouTube sees a
             # token bound to the egress that fetched the video.
             self.assertEqual(options.get("proxy"), proxy)
+
+    def test_low_memory_caps_quality_and_skips_compression(self):
+        with patch.dict(os.environ, {
+            "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
+            "COBALT_PROXY_URL": "",
+            "MIDVOX_LOW_MEMORY": "1",
+        }):
+            result = self.download()
+        self.assertEqual(result, (self.path, None))
+        first = FakeYoutubeDL.calls[0]
+        self.assertIn("height<=480", first["format"])
+        self.assertEqual(first["max_filesize"], 9_500_000)
+        self.assertEqual(self.youtube_calls[0]["compress"], False)
 
 
 if __name__ == "__main__":

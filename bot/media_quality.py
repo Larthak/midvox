@@ -12,6 +12,18 @@ def upload_budget(configured, guild_limit=None):
     return min(configured, int(guild_limit * 0.98)) if guild_limit else configured
 
 
+def compression_disabled():
+    """Whether the deployment cannot afford an ffmpeg re-encode.
+
+    A 512 MB container has to keep the bot, dashboard, and downloader resident,
+    so low-memory mode refuses to spawn ffmpeg and only uploads a source that
+    already fits.
+    """
+    return (os.getenv("MEDIA_DISABLE_COMPRESSION") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def source_cap(limit):
     """Largest source worth downloading for a later re-encode.
 
@@ -201,6 +213,9 @@ def compress_to_budget(path, limit):
     lower resolutions are retried before giving up, which keeps a single
     high-bitrate Instagram rendition from failing the whole download.
     """
+    if compression_disabled():
+        print("[InstaDL] compression disabled by MEDIA_DISABLE_COMPRESSION")
+        return None
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return None
     try:

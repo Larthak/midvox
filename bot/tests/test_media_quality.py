@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from media_quality import (
+    compress_to_budget,
     download_fitting_video,
     download_youtube_video,
     fitting_formats,
@@ -181,6 +182,10 @@ class MediaQualityTests(unittest.TestCase):
                 output.write(b"\x1aE\xdf\xa3" + b"\x00" * 2000)
             self.assertTrue(is_valid_video(mp4))
             self.assertTrue(is_valid_video(webm))
+
+    def test_compression_can_be_disabled_for_low_memory(self):
+        with patch.dict(os.environ, {"MEDIA_DISABLE_COMPRESSION": "1"}):
+            self.assertIsNone(compress_to_budget("missing.mp4", 9_500_000))
 
 
 if __name__ == "__main__":

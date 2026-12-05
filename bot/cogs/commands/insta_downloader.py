@@ -53,6 +53,10 @@ def _env_seconds(name, default):
         return float(default)
 
 
+def _env_flag(name):
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 # Instagram downloads are bounded per route so a single rate-limited fallback
 # cannot hold the "Downloading…" status open for minutes. YouTube keeps its
 # longer budget because yt-dlp may need to mint a fresh PoToken.
@@ -400,6 +404,8 @@ class InstaDownloader(commands.Cog):
         Cobalt extracts and proxies the media, so the bot never has to follow
         a googlevideo/Instagram redirect signed for a different egress IP.
         """
+        if _env_flag("COBALT_DISABLED"):
+            return None
         base_url = os.getenv(
             "COBALT_API_URL", "http://127.0.0.1:9000"
         ).strip().rstrip("/")
@@ -433,6 +439,8 @@ class InstaDownloader(commands.Cog):
             import yt_dlp
         except ImportError:
             return None, "Media Downloader is missing the `yt-dlp` dependency."
+
+        low_memory = _env_flag("MIDVOX_LOW_MEMORY")
 
         # The pinned provider plugin defaults to a 20-second token request.
         # A cold BotGuard mint can take longer on Railway, so allow it to wait
@@ -490,16 +498,37 @@ class InstaDownloader(commands.Cog):
 
         if source == "youtube":
             cookie_file = youtube_cookie_file()
-            youtube_base = {
-                **base,
+            if low_memory:
+                # On a 512 MB instance a 1080p merge plus an ffmpeg re-encode
+                # can exhaust the container. Cap the selector at 480p and
+                # never compress; the merged file should already fit.
+                try:
+                    max_height = int(
+                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "480")
+                    )
+                except (TypeError, ValueError):
+                    max_height = 480
+                youtube_format = (
+                    f"bv*[height<={max_height}][vcodec^=avc1]"
+                    f"+ba[acodec^=mp4a]/"
+                    f"b[height<={max_height}][ext=mp4]/"
+                    f"bv*[height<={max_height}]+ba/"
+                    f"b[ext=mp4]/b"
+                )
+                max_size = upload_limit
+            else:
                 # Prefer H.264/AAC so Discord can play the file without a
                 # second re-encode. The fallbacks still allow VP9/AV1 audio.
-                "format": (
+                youtube_format = (
                     "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"
                     "b[ext=mp4]/bv*+ba/b"
-                ),
+                )
+                max_size = source_cap(upload_limit)
+            youtube_base = {
+                **base,
+                "format": youtube_format,
                 "merge_output_format": "mp4",
-                "max_filesize": source_cap(upload_limit),
+                "max_filesize": max_size,
             }
             # When the container routes Cobalt through WARP, yt-dlp must use
             # the same egress or YouTube rejects the WARP-minted PoToken.
@@ -555,7 +584,7 @@ class InstaDownloader(commands.Cog):
                 with yt_dlp.YoutubeDL(options) as ydl:
                     if source == "youtube":
                         path = download_youtube_video(
-                            ydl, url, upload_limit, compress=True
+                            ydl, url, upload_limit, compress=not low_memory
                         )
                     else:
                         path = download_fitting_video(
@@ -747,7 +776,9 @@ class InstaDownloader(commands.Cog):
         first when WARP is enabled (it shares that egress with the PoToken
         server), then yt-dlp with the local BotGuard PoToken server, then hosted
         Cobalt. Any route may return a file larger than the Discord budget; it
-        is compressed before upload instead of being discarded.
+        is compressed before upload instead of being discarded. Low-memory
+        deployments skip local Cobalt and compression so the container stays
+        under 512 MB.
         """
         loop = asyncio.get_running_loop()
         self._last_cobalt_error = None
@@ -801,6 +832,7 @@ class InstaDownloader(commands.Cog):
                     print("[InstaDL] Instagram embed downloaded successfully")
 
         warp = bool((os.getenv("COBALT_PROXY_URL") or "").strip())
+        cobalt_disabled = _env_flag("COBALT_DISABLED")
 
         async def try_ytdlp():
             nonlocal file_path, ytdlp_error
@@ -818,11 +850,12 @@ class InstaDownloader(commands.Cog):
         # When WARP is enabled Cobalt already owns the egress and PoToken pair
         # that can pass YouTube's datacenter checks, so try it before yt-dlp.
         # yt-dlp's Node runtime is the heaviest path and was what exhausted the
-        # small Render instance before a download could finish.
-        if source == "youtube" and not warp:
+        # small Render instance before a download could finish. If local Cobalt
+        # is disabled for a low-memory deployment, yt-dlp runs first instead.
+        if source == "youtube" and (not warp or cobalt_disabled):
             await try_ytdlp()
 
-        if not file_path:
+        if not file_path and not cobalt_disabled:
             try:
                 file_path = await loop.run_in_executor(
                     None, self._cobalt_download, url, upload_limit, source,
@@ -830,7 +863,7 @@ class InstaDownloader(commands.Cog):
             except Exception as error:
                 print(f"[InstaDL] local Cobalt route failed: {type(error).__name__}")
 
-        if not file_path and source == "youtube" and warp:
+        if not file_path and source == "youtube" and warp and not cobalt_disabled:
             await try_ytdlp()
 
         # With a saved session Cobalt can return a higher-quality rendition, so
