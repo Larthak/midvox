@@ -196,9 +196,10 @@ def download_youtube_video(ydl, url, limit, *, compress=True):
 def compress_to_budget(path, limit):
     """Encode one oversized Reel to a bounded H.264/AAC upload, off the event loop.
 
-    Two-pass ABR targets the exact Discord budget. If the first attempt still
-    lands above it, lower resolutions are retried before giving up, which keeps
-    a single high-bitrate Instagram rendition from failing the whole download.
+    A single-pass ABR encode is roughly half the work of two passes and lands
+    close enough to the Discord budget. If an attempt still lands above it,
+    lower resolutions are retried before giving up, which keeps a single
+    high-bitrate Instagram rendition from failing the whole download.
     """
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return None
@@ -230,27 +231,16 @@ def compress_to_budget(path, limit):
         try:
             handle, output = tempfile.mkstemp(prefix="instadl_discord_", suffix=".mp4")
             os.close(handle)
-            with tempfile.TemporaryDirectory(prefix="instadl_encode_") as work:
-                common = [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                    "-i", path, "-map", "0:v:0",
-                    "-vf", f"scale=trunc(min({height}\\,iw)/2)*2:-2,fps=30",
-                    "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate),
-                    "-bufsize", str(video_bitrate * 2), "-threads", "2",
-                    "-passlogfile", os.path.join(work, "pass"),
-                ]
-                subprocess.run(
-                    common + ["-pass", "1", "-an", "-f", "null", os.devnull],
-                    capture_output=True, check=True, timeout=180,
-                )
-                subprocess.run(
-                    common + [
-                        "-pass", "2", "-map", "0:a:0?", "-c:a", "aac",
-                        "-b:a", str(audio_bitrate), "-movflags", "+faststart", output,
-                    ],
-                    capture_output=True, check=True, timeout=180,
-                )
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", path, "-map", "0:v:0",
+                "-vf", f"scale=trunc(min({height}\\,iw)/2)*2:-2,fps=30",
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate),
+                "-bufsize", str(video_bitrate * 2), "-threads", "2",
+                "-map", "0:a:0?", "-c:a", "aac", "-b:a", str(audio_bitrate),
+                "-movflags", "+faststart", output,
+            ], capture_output=True, check=True, timeout=120)
             if 0 < os.path.getsize(output) <= limit:
                 result, output = output, None
                 return result

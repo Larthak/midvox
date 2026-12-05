@@ -61,12 +61,28 @@ def _is_rate_limit(code):
 
 
 class CobaltClient:
-    def __init__(self, base_url, api_key="", *, log="[InstaDL]"):
+    def __init__(
+        self,
+        base_url,
+        api_key="",
+        *,
+        log="[InstaDL]",
+        deadline_seconds=None,
+        request_timeout=None,
+    ):
         self.base_url = (base_url or "").strip().rstrip("/")
         self.api_key = (api_key or "").strip()
         self.log = log
-        self.deadline_seconds = _seconds("COBALT_DOWNLOAD_TIMEOUT", 180)
-        self.request_timeout = _seconds("COBALT_REQUEST_TIMEOUT", 25)
+        self.deadline_seconds = (
+            _seconds("COBALT_DOWNLOAD_TIMEOUT", 180)
+            if deadline_seconds is None
+            else max(1.0, float(deadline_seconds))
+        )
+        self.request_timeout = (
+            _seconds("COBALT_REQUEST_TIMEOUT", 25)
+            if request_timeout is None
+            else max(1.0, float(request_timeout))
+        )
         self.last_error = None
         self.errors = []
 

@@ -63,6 +63,55 @@ class InstagramApiTests(unittest.TestCase):
         self.assertTrue(mobile)
         self.assertEqual(mobile[0]["X-CSRFToken"], "csrf")
 
+    def test_stops_after_a_payload_with_playable_renditions(self):
+        calls = []
+
+        def fake_json(url, headers, timeout=15):
+            calls.append(url)
+            return {"items": [{"video_versions": [
+                {"url": "https://cdn.example/reel.mp4", "width": 720, "height": 1280},
+            ]}]}
+
+        with patch.object(instagram_api, "_json", side_effect=fake_json):
+            payloads = instagram_api.api_payloads("DcUAiUBzAw0", "sessionid=session")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(payloads)
+
+    def test_prefers_a_rendition_that_already_fits(self):
+        payload = {"items": [{"video_versions": [
+            {"url": "https://cdn.example/high.mp4", "width": 1080, "height": 1920},
+            {"url": "https://cdn.example/low.mp4", "width": 640, "height": 360},
+        ]}]}
+        sizes = {
+            "https://cdn.example/high.mp4": 20_000_000,
+            "https://cdn.example/low.mp4": 4_000_000,
+        }
+        with patch.object(instagram_api, "api_payloads", return_value=[payload]), \
+             patch.object(instagram_api, "_probe_size", side_effect=lambda url, cookie, timeout=0: sizes.get(url)), \
+             patch.object(instagram_api, "_download_media", return_value="/tmp/reel.mp4") as media:
+            result = instagram_api.download("DcUAiUBzAw0", 9_500_000)
+
+        self.assertEqual(result, "/tmp/reel.mp4")
+        self.assertEqual(media.call_args.args[0], "https://cdn.example/low.mp4")
+
+    def test_uses_the_smallest_source_when_no_rendition_fits(self):
+        payload = {"items": [{"video_versions": [
+            {"url": "https://cdn.example/high.mp4", "width": 1080, "height": 1920},
+            {"url": "https://cdn.example/low.mp4", "width": 720, "height": 1280},
+        ]}]}
+        sizes = {
+            "https://cdn.example/high.mp4": 40_000_000,
+            "https://cdn.example/low.mp4": 12_000_000,
+        }
+        with patch.object(instagram_api, "api_payloads", return_value=[payload]), \
+             patch.object(instagram_api, "_probe_size", side_effect=lambda url, cookie, timeout=0: sizes.get(url)), \
+             patch.object(instagram_api, "_download_media", return_value="/tmp/reel.mp4") as media:
+            result = instagram_api.download("DcUAiUBzAw0", 9_500_000)
+
+        self.assertEqual(result, "/tmp/reel.mp4")
+        self.assertEqual(media.call_args.args[0], "https://cdn.example/low.mp4")
+
     def test_refuses_media_from_foreign_hosts(self):
         with patch.object(instagram_api.urllib.request, "urlopen") as fetch:
             self.assertIsNone(instagram_api._download_media(

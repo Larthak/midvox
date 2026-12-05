@@ -6,10 +6,14 @@ media-info endpoint both return playable ``video_versions`` for a shortcode.
 This module asks those two endpoints directly, so Reels download even when
 Cobalt's generic Instagram extractor or yt-dlp are rate-limited.
 
-The returned file may be larger than the Discord upload budget; the downloader
-compresses it afterwards instead of rejecting the only available rendition.
+Reels usually expose several renditions. The downloader probes their sizes and
+prefers the best rendition that already fits Discord's upload budget, so the
+common case never pays for a second ffmpeg encode. Only when every rendition is
+too large does it keep the smallest source (the cheapest encode) and let the
+caller compress it.
 """
 
+import concurrent.futures
 import json
 import os
 import tempfile
@@ -35,6 +39,10 @@ _NO_COOKIE_HINT = (
     "No Instagram session is configured; add INSTAGRAM_COOKIES or sign in "
     "through the dashboard's Instagram login."
 )
+# How long a rendition size probe may take. A HEAD/Range round trip is cheap,
+# but it must never delay the download on a slow CDN.
+PROBE_TIMEOUT = 4.0
+MAX_PROBES = 4
 
 
 def shortcode_to_media_id(shortcode):
@@ -97,7 +105,7 @@ def _mobile_headers(cookie_header):
     return headers
 
 
-def _json(url, headers, timeout=15):
+def _json(url, headers, timeout=12):
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -119,7 +127,16 @@ def _json(url, headers, timeout=15):
     return data if isinstance(data, dict) else None
 
 
-def _collect_versions(node, found):
+def _candidate(url, node=None, height=0, width=0):
+    return {
+        "url": url,
+        "height": int(height or (node or {}).get("height") or 0),
+        "width": int(width or (node or {}).get("width") or 0),
+        "size": None,
+    }
+
+
+def _collect_candidates(node, found):
     if isinstance(node, dict):
         versions = node.get("video_versions")
         if isinstance(versions, list):
@@ -128,79 +145,190 @@ def _collect_versions(node, found):
                     continue
                 url = version.get("url")
                 if isinstance(url, str) and url.startswith(("http://", "https://")):
-                    found.append(
-                        (int(version.get("height") or 0),
-                         int(version.get("width") or 0), url)
-                    )
+                    found.append(_candidate(url, version))
         for key in ("video_url", "contentUrl", "playable_url"):
             url = node.get(key)
             if isinstance(url, str) and url.startswith(("http://", "https://")):
-                found.append(
-                    (int(node.get("height") or 0),
-                     int(node.get("width") or 0), url)
-                )
+                found.append(_candidate(url, node))
         for value in node.values():
-            _collect_versions(value, found)
+            _collect_candidates(value, found)
     elif isinstance(node, list):
         for value in node:
-            _collect_versions(value, found)
+            _collect_candidates(value, found)
+
+
+def video_candidates(payload):
+    """Return distinct renditions, highest resolution first."""
+    found = []
+    _collect_candidates(payload, found)
+    seen = set()
+    ordered = []
+    for candidate in sorted(
+        found,
+        key=lambda item: (item["height"], item["width"]),
+        reverse=True,
+    ):
+        if candidate["url"] not in seen:
+            seen.add(candidate["url"])
+            ordered.append(candidate)
+    return ordered
 
 
 def video_urls(payload):
     """Return distinct video URLs, highest resolution first."""
-    found = []
-    _collect_versions(payload, found)
-    seen = set()
-    ordered = []
-    for height, width, url in sorted(found, key=lambda item: (item[0], item[1]), reverse=True):
-        if url not in seen:
-            seen.add(url)
-            ordered.append(url)
+    return [candidate["url"] for candidate in video_candidates(payload)]
+
+
+def _probe_size(url, cookie_header, timeout=PROBE_TIMEOUT):
+    """Return a rendition's byte size without downloading its body."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.instagram.com/",
+        "Range": "bytes=0-0",
+    }
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    try:
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            content_range = response.headers.get("Content-Range", "")
+            if "/" in content_range:
+                total = content_range.rsplit("/", 1)[-1].strip()
+                if total.isdigit():
+                    return int(total)
+            length = response.headers.get("Content-Length", "")
+            if length.isdigit():
+                return int(length)
+    except Exception:
+        return None
+    return None
+
+
+def _probe_sizes(candidates, cookie_header, deadline=None):
+    """Fill in sizes for the renditions in parallel, bounded by a deadline."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return
+    targets = [candidate for candidate in candidates if not candidate.get("size")][:MAX_PROBES]
+    if not targets:
+        return
+    timeout = PROBE_TIMEOUT
+    if deadline is not None:
+        timeout = max(1.0, min(timeout, deadline - time.monotonic()))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futures = {
+            pool.submit(_probe_size, candidate["url"], cookie_header, timeout): candidate
+            for candidate in targets
+        }
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=timeout + 1):
+                candidate = futures[future]
+                try:
+                    candidate["size"] = future.result()
+                except Exception:
+                    candidate["size"] = None
+        except concurrent.futures.TimeoutError:
+            pass
+
+
+def _rank_candidates(candidates, limit, cap):
+    """Order renditions so the first download is the fastest useful choice.
+
+    Prefer the best rendition that already fits the Discord budget (no encode).
+    Otherwise keep the smallest source so compression has the least work.
+    """
+    known = [candidate for candidate in candidates if candidate.get("size")]
+    fitting = [
+        candidate for candidate in known
+        if 0 < candidate["size"] <= limit
+    ]
+    if fitting:
+        return sorted(
+            fitting,
+            key=lambda item: (item["height"], item["width"], item["size"]),
+            reverse=True,
+        )
+
+    unknown = [candidate for candidate in candidates if not candidate.get("size")]
+    if not known:
+        # Size probes failed. Keep the previous highest-quality order; one
+        # request may still be under the budget.
+        return sorted(
+            unknown,
+            key=lambda item: (item["height"], item["width"]),
+            reverse=True,
+        )
+
+    usable = [candidate for candidate in known if candidate["size"] <= cap]
+    ordered = sorted(usable, key=lambda item: item["size"])
+    ordered.extend(sorted(
+        (candidate for candidate in known if candidate["size"] > cap),
+        key=lambda item: item["size"],
+    ))
+    ordered.extend(sorted(
+        unknown,
+        key=lambda item: (item["height"], item["width"]),
+    ))
     return ordered
 
 
-def api_payloads(shortcode, cookie_header, timeout=15):
-    """Ask every Instagram API route that can return a Reel's video URL."""
+def api_payloads(shortcode, cookie_header, timeout=12, deadline=None):
+    """Ask Instagram's API routes until one returns playable renditions."""
     media_id = shortcode_to_media_id(shortcode)
     payloads = []
 
-    if media_id:
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    def call(url, headers):
+        limit = timeout
+        if deadline is not None:
+            limit = max(1.0, min(timeout, deadline - time.monotonic()))
+        return _json(url, headers, limit)
+
+    if media_id and not expired():
         for base in ("https://i.instagram.com", "https://www.instagram.com"):
-            payload = _json(
+            if expired():
+                break
+            payload = call(
                 f"{base}/api/v1/media/{media_id}/info/",
                 _mobile_headers(cookie_header),
-                timeout,
             )
             if payload:
                 payloads.append(payload)
+                if video_candidates(payload):
+                    return payloads
 
-    variables = json.dumps({
-        "shortcode": shortcode,
-        "include_reel": True,
-        "include_logged_out_extras": False,
-        "server_timestamps": True,
-    }, separators=(",", ":"))
-    query = urllib.parse.urlencode({
-        "doc_id": GRAPHQL_DOC_ID,
-        "variables": variables,
-    })
-    payload = _json(
-        f"https://www.instagram.com/graphql/query/?{query}",
-        _desktop_headers(shortcode, cookie_header),
-        timeout,
-    )
-    if payload:
-        payloads.append(payload)
+    if not expired():
+        variables = json.dumps({
+            "shortcode": shortcode,
+            "include_reel": True,
+            "include_logged_out_extras": False,
+            "server_timestamps": True,
+        }, separators=(",", ":"))
+        query = urllib.parse.urlencode({
+            "doc_id": GRAPHQL_DOC_ID,
+            "variables": variables,
+        })
+        payload = call(
+            f"https://www.instagram.com/graphql/query/?{query}",
+            _desktop_headers(shortcode, cookie_header),
+        )
+        if payload:
+            payloads.append(payload)
+            if video_candidates(payload):
+                return payloads
 
     # The older private shortcode endpoint still works from some egress IPs
     # and needs no numeric media id.
-    payload = _json(
-        f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis",
-        _desktop_headers(shortcode, cookie_header),
-        timeout,
-    )
-    if payload:
-        payloads.append(payload)
+    if not expired():
+        payload = call(
+            f"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis",
+            _desktop_headers(shortcode, cookie_header),
+        )
+        if payload:
+            payloads.append(payload)
     return payloads
 
 
@@ -269,37 +397,48 @@ def _download_media(url, cookie_header, cap, timeout):
                 pass
 
 
-def download(shortcode, limit, *, cookie_header="", timeout=20, deadline=None):
+def download(shortcode, limit, *, cookie_header="", timeout=12, deadline=None):
     """Return a Reel path from Instagram's API, even when it needs compression.
 
-    ``limit`` is the Discord upload budget. The source is allowed to exceed it
-    so the caller can encode it down; only the hard compression cap stops a
-    download.
+    ``limit`` is the Discord upload budget. When a rendition already fits, it is
+    downloaded directly and no encode is needed. Otherwise the smallest source
+    is kept so the caller can encode it down; only the hard compression cap
+    stops a download.
     """
     cap = source_cap(limit)
     if deadline is None:
-        deadline = time.monotonic() + 120
-    payloads = api_payloads(shortcode, cookie_header, timeout=timeout)
+        deadline = time.monotonic() + 45
+    payloads = api_payloads(shortcode, cookie_header, timeout=timeout, deadline=deadline)
     if not payloads and not cookie_header:
         print(f"[InstaAPI] {_NO_COOKIE_HINT}")
-    urls = []
+
+    candidates = []
     seen = set()
     for payload in payloads:
-        for url in video_urls(payload):
-            if url not in seen:
-                seen.add(url)
-                urls.append(url)
-    if not urls:
+        for candidate in video_candidates(payload):
+            if candidate["url"] not in seen:
+                seen.add(candidate["url"])
+                candidates.append(candidate)
+    if not candidates:
         print("[InstaAPI] no playable video version in the API response")
         return None
-    for url in urls:
+
+    _probe_sizes(candidates, cookie_header, deadline=deadline)
+    for candidate in _rank_candidates(candidates, limit, cap):
         if time.monotonic() >= deadline:
             break
         path = _download_media(
-            url, cookie_header, cap,
+            candidate["url"], cookie_header, cap,
             min(timeout, max(5, deadline - time.monotonic())),
         )
         if path:
-            print(f"[InstaAPI] downloaded Reel through Instagram's API ({os.path.getsize(path)} bytes)")
+            try:
+                size = candidate.get("size") or os.path.getsize(path)
+            except OSError:
+                size = 0
+            print(
+                f"[InstaAPI] downloaded Reel through Instagram's API "
+                f"({size} bytes, {candidate['height']}p)"
+            )
             return path
     return None
