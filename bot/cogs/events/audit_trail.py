@@ -127,12 +127,20 @@ class AuditTrail(commands.Cog):
             self._missing = True
             print(
                 f"[audit] audit channel {_channel_id()} is not visible to the bot; "
-                "add the bot to that server or fix AUDIT_LOG_CHANNEL_ID"
+                "add the bot to that server or fix AUDIT_LOG_CHANNEL_ID",
+                flush=True,
             )
         return channel
 
     async def _sender(self):
         await self.bot.wait_until_ready()
+        channel = await self._audit_channel()
+        if channel is not None:
+            print(
+                f"[audit] logging to #{getattr(channel, 'name', 'unknown')} "
+                f"({channel.id}) in {getattr(channel.guild, 'name', 'unknown')}",
+                flush=True,
+            )
         while True:
             embed = await self._queue.get()
             try:

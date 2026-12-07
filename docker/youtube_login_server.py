@@ -20,10 +20,32 @@ COOKIE_FILE = Path(os.getenv("COOKIE_PATH", "/tmp/midvox-youtube-cookies.json"))
 LOGIN_HOST = os.getenv("YT_LOGIN_HOST", "127.0.0.1")
 LOGIN_PORT = int(os.getenv("YT_LOGIN_PORT", "8082"))
 BROWSER_LOG_DIR = Path(os.getenv("LOGIN_BROWSER_LOG_DIR", "/tmp/midvox-login"))
+
+
+def _env_flag(name):
+    return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# A 512 MB container cannot run Chromium next to the bot and dashboard in
+# headful mode. Headless Chromium uses no Xvfb and, with single-process mode,
+# roughly half the memory. The owner can still see and interact with it through
+# the dashboard screenshots.
+LOW_MEMORY = _env_flag("MIDVOX_LOW_MEMORY") or _env_flag("LOW_MEMORY")
+_LOGIN_HEADLESS_ENV = (os.getenv("LOGIN_HEADLESS", "") or "").strip().lower()
+if _LOGIN_HEADLESS_ENV in ("0", "false", "no", "off"):
+    HEADLESS_LOGIN = False
+elif _LOGIN_HEADLESS_ENV in ("1", "true", "yes", "on"):
+    HEADLESS_LOGIN = True
+else:
+    HEADLESS_LOGIN = LOW_MEMORY
+DEFAULT_START_TIMEOUT = "150" if LOW_MEMORY else "40"
 try:
-    BROWSER_START_TIMEOUT = max(10.0, float(os.getenv("LOGIN_BROWSER_START_TIMEOUT", "40")))
+    BROWSER_START_TIMEOUT = max(
+        10.0,
+        float(os.getenv("LOGIN_BROWSER_START_TIMEOUT", DEFAULT_START_TIMEOUT)),
+    )
 except ValueError:
-    BROWSER_START_TIMEOUT = 40.0
+    BROWSER_START_TIMEOUT = float(DEFAULT_START_TIMEOUT)
 
 
 class BrowserUnavailable(ValueError):
@@ -463,6 +485,13 @@ class LoginBrowser:
                 print(f"[{self.kind}-login] {label}: {excerpt}", flush=True)
                 excerpts.append(f"{label}: {excerpt}")
         detail = f"The Railway login browser could not start ({reason})."
+        if LOW_MEMORY and (
+            "out of memory" in reason or "did not answer" in reason
+        ):
+            detail += (
+                " Render's 512 MB instance leaves too little memory for Chromium. "
+                "Paste cookies on this page instead, or upgrade to the 2 GB instance."
+            )
         if excerpts:
             detail = f"{detail} {' '.join(excerpts)}"
         return f"{detail[:700]} Check the [login] lines in the deployment log."
@@ -525,22 +554,47 @@ class LoginBrowser:
     async def start(self):
         await self.stop()
         self.profile = tempfile.TemporaryDirectory(prefix=f"midvox-{self.kind}-login-")
-        await self.start_display()
+        if not HEADLESS_LOGIN:
+            await self.start_display()
         args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--disable-extensions", "--mute-audio", "--renderer-process-limit=1",
-                "--js-flags=--max-old-space-size=256", "--disable-background-networking",
-                "--disable-component-update", "--disable-default-apps",
-                "--disable-breakpad", "--disable-crash-reporter",
+                "--disable-background-networking", "--disable-component-update",
+                "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                f"--user-data-dir={self.profile.name}", "--window-size=1100,800",
-                "about:blank" if self.kind in ("youtube", "instagram") else self.url]
+                f"--user-data-dir={self.profile.name}", "--window-size=1100,800"]
+        if HEADLESS_LOGIN:
+            # No Xvfb and no separate renderer keeps the browser close to the
+            # memory already available on a 512 MB instance.
+            args.extend([
+                "--headless=new", "--single-process", "--no-zygote",
+                "--js-flags=--max-old-space-size=96",
+                "--lang=en-US",
+                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/140.0.0.0 Safari/537.36",
+                "--disable-features=Translate,BackForwardCache,"
+                "CalculateNativeWinOcclusion,site-per-process,IsolateOrigins,"
+                "OptimizationHints,MediaRouter",
+            ])
+        else:
+            args.append("--js-flags=--max-old-space-size=256")
+        args.append("about:blank" if self.kind in ("youtube", "instagram") else self.url)
         if self.kind == "youtube" and os.getenv("COBALT_PROXY_URL"):
             args.insert(-1, f"--proxy-server={os.environ['COBALT_PROXY_URL']}")
         chromium_log = self.open_browser_log("chromium")
+        env = dict(os.environ)
+        if self.display_name:
+            env["DISPLAY"] = self.display_name
+        mode = "headless single-process" if HEADLESS_LOGIN else "headful"
+        print(
+            f"[{self.kind}-login] launching {mode} Chromium "
+            f"(start timeout {BROWSER_START_TIMEOUT:.0f}s)",
+            flush=True,
+        )
         try:
             self.process = await asyncio.create_subprocess_exec(
-                *args, env=dict(os.environ, DISPLAY=self.display_name),
+                *args, env=env,
                 stdout=chromium_log, stderr=chromium_log,
             )
         except OSError as exc:

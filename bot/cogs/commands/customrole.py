@@ -522,7 +522,10 @@ class Customrole(commands.Cog):
 
         for prefix in prefixes:
             if message.content.startswith(prefix):
-                command_name = message.content[len(prefix):].split()[0]
+                remainder = message.content[len(prefix):].strip()
+                if not remainder:
+                    return
+                command_name = remainder.split()[0]
                 break
         else:
             return

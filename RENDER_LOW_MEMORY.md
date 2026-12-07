@@ -27,7 +27,12 @@ Low-memory mode:
 - caps the dashboard Node heap at 96 MB,
 - keeps the lightweight account/bump worker but never the Electron desktop app,
 - caps YouTube at 720p, stepping down to 480p/360p/240p only when the file
-  would exceed the server's upload limit.
+  would exceed the server's upload limit,
+- runs the owner login browser headless with single-process Chromium (no Xvfb)
+  and a 150 s startup budget, because headful Chromium cannot fit next to the
+  bot in 512 MB. If it still cannot start, use **Paste cookies** on the same
+  page. Force the old browser with `LOGIN_HEADLESS=0`; tune the wait with
+  `LOGIN_BROWSER_START_TIMEOUT`.
 
 ## Quality and upload limits
 
