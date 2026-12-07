@@ -498,35 +498,51 @@ class InstaDownloader(commands.Cog):
 
         if source == "youtube":
             cookie_file = youtube_cookie_file()
-            if low_memory:
-                # On a 512 MB instance a 1080p merge plus an ffmpeg re-encode
-                # can exhaust the container. Cap the selector at 480p and
-                # never compress; the merged file should already fit.
-                try:
-                    max_height = int(
-                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "480")
+
+            def youtube_format(height=None):
+                """Build a format selector, optionally capped at a height."""
+                if height is not None:
+                    # Low-memory: prefer a muxed mp4 so no separate audio merge
+                    # is needed, then allow adaptive H.264/AAC at the same cap.
+                    return (
+                        f"b[height<={height}][ext=mp4]/"
+                        f"bv*[height<={height}][vcodec^=avc1]"
+                        f"+ba[acodec^=mp4a]/"
+                        f"bv*[height<={height}]+ba/"
+                        f"b[height<={height}]/"
+                        f"b[ext=mp4]/b"
                     )
-                except (TypeError, ValueError):
-                    max_height = 480
-                youtube_format = (
-                    f"bv*[height<={max_height}][vcodec^=avc1]"
-                    f"+ba[acodec^=mp4a]/"
-                    f"b[height<={max_height}][ext=mp4]/"
-                    f"bv*[height<={max_height}]+ba/"
-                    f"b[ext=mp4]/b"
-                )
-                max_size = upload_limit
-            else:
                 # Prefer H.264/AAC so Discord can play the file without a
                 # second re-encode. The fallbacks still allow VP9/AV1 audio.
-                youtube_format = (
+                return (
                     "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"
                     "b[ext=mp4]/bv*+ba/b"
                 )
+
+            if low_memory:
+                # On a 512 MB instance a 1080p merge plus an ffmpeg re-encode
+                # can exhaust the container. Stay at or below the configured
+                # height and never compress. A 480p Short can still exceed
+                # Discord's upload budget, so add 360p and 240p attempts
+                # instead of failing the whole link.
+                try:
+                    requested_height = int(
+                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "480")
+                    )
+                except (TypeError, ValueError):
+                    requested_height = 480
+                heights = [requested_height]
+                for fallback in (360, 240):
+                    if fallback < requested_height:
+                        heights.append(fallback)
+                max_size = upload_limit
+            else:
+                heights = []
                 max_size = source_cap(upload_limit)
+
             youtube_base = {
                 **base,
-                "format": youtube_format,
+                "format": youtube_format(heights[0] if heights else None),
                 "merge_output_format": "mp4",
                 "max_filesize": max_size,
             }
@@ -556,13 +572,23 @@ class InstaDownloader(commands.Cog):
                     },
                 },
             }
-            # Public Shorts first use the cookie-free BotGuard session so a
-            # stale owner cookie can never block them.
-            add(pot_options)
-            if cookie_file:
-                add({**youtube_base, "cookiefile": cookie_file})
-                add({**pot_options, "cookiefile": cookie_file})
-            add(dict(youtube_base))
+            if low_memory:
+                # yt-dlp aborts a download that exceeds max_filesize instead of
+                # picking a smaller format. Try each height in turn so one
+                # oversized rendition cannot fail the link.
+                for height in heights:
+                    options = {**pot_options, "format": youtube_format(height)}
+                    add(options)
+                    if cookie_file:
+                        add({**options, "cookiefile": cookie_file})
+            else:
+                # Public Shorts first use the cookie-free BotGuard session so
+                # a stale owner cookie can never block them.
+                add(pot_options)
+                if cookie_file:
+                    add({**youtube_base, "cookiefile": cookie_file})
+                    add({**pot_options, "cookiefile": cookie_file})
+                add(dict(youtube_base))
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()
@@ -846,6 +872,11 @@ class InstaDownloader(commands.Cog):
             else:
                 if file_path:
                     print(f"[InstaDL] yt-dlp downloaded {source} successfully")
+                else:
+                    print(
+                        f"[InstaDL] yt-dlp returned no media for {source} "
+                        f"({ytdlp_error or 'no error'})"
+                    )
 
         # When WARP is enabled Cobalt already owns the egress and PoToken pair
         # that can pass YouTube's datacenter checks, so try it before yt-dlp.
@@ -902,7 +933,11 @@ class InstaDownloader(commands.Cog):
                 print(f"[InstaDL] yt-dlp route failed: {type(error).__name__}")
 
         if not file_path:
-            print(f"[InstaDL] all download routes failed for {url}")
+            print(
+                f"[InstaDL] all download routes failed for {url} "
+                f"(yt-dlp: {ytdlp_error or 'no error'}, "
+                f"cobalt: {self._last_cobalt_error or 'not tried'})"
+            )
             await self._send_download_failure(message, source, ytdlp_error)
             return
 

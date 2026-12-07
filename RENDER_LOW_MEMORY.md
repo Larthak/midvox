@@ -21,7 +21,8 @@ Low-memory mode:
 - caps the dashboard Node heap at 96 MB,
 - skips the optional bump worker,
 - limits media downloads to a source that already fits Discord's upload limit,
-- caps YouTube at 480p so the download usually needs no re-encode.
+- caps YouTube at 480p, stepping down to 360p/240p when a larger file will not
+  fit, so the download usually needs no re-encode.
 
 YouTube then downloads with `yt-dlp` using the local PoToken server and, when
 `WARP=1`, the WARP egress. Instagram uses its own API/embed routes.

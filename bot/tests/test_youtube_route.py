@@ -55,12 +55,12 @@ class YouTubeRouteTests(unittest.TestCase):
             sys.modules["yt_dlp"] = self.previous
         self.folder.cleanup()
 
-    def download(self):
+    def download(self, result=None):
         self.youtube_calls = []
 
         def fake_youtube(*_args, **kwargs):
             self.youtube_calls.append(kwargs)
-            return self.path
+            return self.path if result is None else result
 
         namespace = {
             "os": os,
@@ -137,6 +137,19 @@ class YouTubeRouteTests(unittest.TestCase):
         self.assertIn("height<=480", first["format"])
         self.assertEqual(first["max_filesize"], 9_500_000)
         self.assertEqual(self.youtube_calls[0]["compress"], False)
+
+    def test_low_memory_falls_back_to_smaller_heights(self):
+        with patch.dict(os.environ, {
+            "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
+            "COBALT_PROXY_URL": "",
+            "MIDVOX_LOW_MEMORY": "1",
+        }):
+            result = self.download(result=False)
+        self.assertEqual(result, (None, None))
+        formats = [options["format"] for options in FakeYoutubeDL.calls]
+        self.assertIn("height<=480", formats[0])
+        self.assertIn("height<=360", formats[1])
+        self.assertIn("height<=240", formats[2])
 
 
 if __name__ == "__main__":
