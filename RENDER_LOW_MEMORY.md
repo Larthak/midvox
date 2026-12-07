@@ -20,7 +20,7 @@ Low-memory mode:
 - keeps ffmpeg compression, but narrows it to 480p → 360p on one thread,
 - allows a source up to 25 MB so a Reel can be fetched and re-encoded,
 - caps the dashboard Node heap at 96 MB,
-- skips the optional bump worker,
+- keeps the lightweight account/bump worker but never the Electron desktop app,
 - caps YouTube at 480p, stepping down to 360p/240p when a larger file will not
   fit, so YouTube usually needs no re-encode.
 
@@ -38,8 +38,10 @@ YouTube then downloads with `yt-dlp` using the local PoToken server and, when
 - If compression itself runs out of memory, set
   `MEDIA_DISABLE_COMPRESSION=1`. Media larger than Discord's limit will then
   fail with a "too large" message instead of being encoded.
-- Auto-bump is off. Set `BUMP_ENABLED=1` to run it; it may still run out of
-  memory on a 512 MB instance.
+- Auto-bump runs through the lightweight account Gateway (~40 MB). It needs a
+  saved Discord login (Admin Panel → Discord login) or `USER_TOKEN`, plus
+  `BUMP_CHANNEL_ID`. Set `BUMP_ENABLED=0` to turn it off. The heavy Electron
+  desktop client is always disabled in low-memory mode.
 - Local Cobalt is off. Set `COBALT_ENABLED=1` to force it on; it may still run
   out of memory.
 

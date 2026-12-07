@@ -110,9 +110,19 @@ BUMP_PID=""
 # Restore encrypted owner logins before starting the optional account worker.
 export COOKIE_PATH=/tmp/midvox-youtube-cookies.json
 timeout 40s python /opt/youtube-session/youtube_session_store.py || echo "WARNING: Login restore timed out; continuing startup."
-if [ "$LOW_MEMORY" = "1" ] && [ "${BUMP_ENABLED:-0}" != "1" ]; then
-  echo "Low-memory mode: optional account worker disabled (set BUMP_ENABLED=1 to run it)."
-else
+
+# The account worker powers /bump and linked-account interactions. Its default
+# Gateway path is a small aiohttp client (~40 MB), so it stays enabled in
+# low-memory mode; only the heavy Electron desktop client is suppressed. Set
+# BUMP_ENABLED=0 to turn the worker off completely.
+RUN_BUMP=1
+if [ "${BUMP_ENABLED:-1}" = "0" ]; then
+  RUN_BUMP=0
+fi
+if [ "$LOW_MEMORY" = "1" ]; then
+  export DISCORD_DESKTOP_ENABLED=false
+fi
+if [ "$RUN_BUMP" = "1" ]; then
   echo "Starting optional account supervisor in the background..."
   (
     cd "$ROOT/bot" || exit 1
@@ -129,6 +139,8 @@ else
     done
   ) &
   BUMP_PID=$!
+else
+  echo "Optional account worker disabled (BUMP_ENABLED=0)."
 fi
 
 # Railway's datacenter egress is rejected by YouTube even with valid cookies.
