@@ -1,0 +1,9 @@
+Temporary marker: on Render only, start.sh keeps the bot, bump worker, WARP,
+Cobalt and the YouTube session server off so the one-time login browser can run
+on the 512 MB instance.
+
+Open /dashboard/youtube-login (or /dashboard/instagram-login), sign in, and press
+"Save session and close". Then delete this file and redeploy to bring the full
+bot back. The saved cookies restore from MongoDB automatically.
+
+Delete this file after the session is saved.
