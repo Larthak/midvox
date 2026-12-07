@@ -108,10 +108,10 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
   return <section className="mx-auto max-w-6xl space-y-4">
     <div>
       <h1 className="text-2xl font-semibold tracking-tight text-[var(--panel-ink)]">{label} login on Railway</h1>
-      <p className="mt-1.5 max-w-3xl text-sm leading-6 text-[var(--panel-muted)]">Click a field inside the browser, then type or paste directly. Enter, Tab, Backspace, arrow keys and Ctrl+A work inside it. Press Escape to leave keyboard control. Complete any verification yourself, then save the session.</p>
+      <p className="mt-1.5 max-w-3xl text-sm leading-6 text-[var(--panel-muted)]">Click a field inside the browser, then type or paste directly. Enter, Tab, Backspace, arrow keys and Ctrl+A work inside it. Press Escape to leave keyboard control. Complete any verification yourself, then save the session. The first <strong>Open browser</strong> can take 2–3 minutes on Render&apos;s free instance; leave the page open.</p>
     </div>
     <div className="flex flex-wrap gap-2">
-      <Button disabled={busy} onClick={() => action("start")}>Open browser</Button>
+      <Button disabled={busy} onClick={() => { setMessage("Starting Chromium… on Render's free CPU this can take 2–3 minutes. Keep this page open."); void action("start"); }}>Open browser</Button>
       <Button variant="outline" disabled={busy || !running} onClick={() => action(service)}>Return to {label}</Button>
       <Button disabled={busy || !running} onClick={() => action("save")}>Save session and close</Button>
       <Button variant="outline" disabled={busy || !running} onClick={() => action("stop")}>Close browser</Button>
