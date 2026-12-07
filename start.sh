@@ -120,7 +120,10 @@ if [ "$LOGIN_ONLY" = "auto" ]; then
   fi
 fi
 if [ "$LOGIN_ONLY" = "1" ]; then
-  export LOGIN_HEADLESS="${LOGIN_HEADLESS:-1}"
+  # With the bot off there is room for a real window under Xvfb. Google
+  # rejects headless Chromium with "This browser or app may not be secure",
+  # so login-only mode uses the headful browser.
+  export LOGIN_HEADLESS="${LOGIN_HEADLESS:-0}"
   echo "Login-only mode: bot, bump worker, WARP, Cobalt and the YouTube session server are disabled."
 fi
 

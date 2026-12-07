@@ -28,12 +28,15 @@ Low-memory mode:
 - keeps the lightweight account/bump worker but never the Electron desktop app,
 - caps YouTube at 720p, stepping down to 480p/360p/240p only when the file
   would exceed the server's upload limit,
-- runs the owner login browser headless with single-process Chromium (no Xvfb)
-  and a 150 s startup budget, because headful Chromium cannot fit next to the
-  bot in 512 MB. Slow page actions wait up to 30 s (`LOGIN_COMMAND_TIMEOUT`)
-  instead of closing the browser. If it still cannot start, use **Paste cookies**
-  on the same page. Force the old browser with `LOGIN_HEADLESS=0`; tune the wait
-  with `LOGIN_BROWSER_START_TIMEOUT`.
+- in normal low-memory mode, runs the login browser headless with
+  single-process Chromium (no Xvfb) and a 150 s startup budget, because headful
+  Chromium cannot fit next to the bot in 512 MB. Slow page actions wait up to
+  30 s (`LOGIN_COMMAND_TIMEOUT`) instead of closing the browser,
+- in `LOGIN_ONLY` mode, runs a real headful Chromium under Xvfb because Google
+  rejects headless sign-in with "This browser or app may not be secure". The bot
+  is off, so the window fits. If it still cannot start, use **Paste cookies**.
+  Force either mode with `LOGIN_HEADLESS=1` or `0`; tune the wait with
+  `LOGIN_BROWSER_START_TIMEOUT`.
 
 ## One-time browser login on 512 MB
 

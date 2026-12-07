@@ -581,9 +581,7 @@ class LoginBrowser:
             await self.start_display()
         args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
-                "--disable-extensions", "--mute-audio", "--renderer-process-limit=1",
-                "--disable-background-networking", "--disable-component-update",
-                "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter",
+                "--mute-audio",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                 f"--user-data-dir={self.profile.name}", "--window-size=1100,800"]
         if HEADLESS_LOGIN:
@@ -591,17 +589,24 @@ class LoginBrowser:
             # memory already available on a 512 MB instance.
             args.extend([
                 "--headless=new", "--single-process", "--no-zygote",
+                "--disable-extensions", "--renderer-process-limit=1",
+                "--disable-background-networking", "--disable-component-update",
+                "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter",
                 "--js-flags=--max-old-space-size=96",
                 "--lang=en-US",
-                "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/140.0.0.0 Safari/537.36",
                 "--disable-features=Translate,BackForwardCache,"
                 "CalculateNativeWinOcclusion,site-per-process,IsolateOrigins,"
                 "OptimizationHints,MediaRouter",
             ])
         else:
-            args.append("--js-flags=--max-old-space-size=256")
+            # Headful under Xvfb with normal browser flags. Google rejects
+            # headless Chromium and spoofed user agents at sign-in.
+            args.extend([
+                "--js-flags=--max-old-space-size=192",
+                "--lang=en-US",
+                "--disable-blink-features=AutomationControlled",
+                "--window-position=0,0",
+            ])
         args.append("about:blank" if self.kind in ("youtube", "instagram") else self.url)
         if self.kind == "youtube" and os.getenv("COBALT_PROXY_URL"):
             args.insert(-1, f"--proxy-server={os.environ['COBALT_PROXY_URL']}")
@@ -659,6 +664,11 @@ class LoginBrowser:
                     await self.command("Network.enable")
                     await self.command("Emulation.setDeviceMetricsOverride", {
                         "width": 1100, "height": 800, "deviceScaleFactor": 1, "mobile": False,
+                    })
+                    # ChromeDriver marks pages as automated; plain CDP normally
+                    # leaves this false, but make it explicit for Google.
+                    await self.command("Page.addScriptToEvaluateOnNewDocument", {
+                        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => false});",
                     })
                     if self.kind == "youtube":
                         # Account management needs no video streams or feed thumbnails.
