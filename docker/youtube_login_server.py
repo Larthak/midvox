@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -24,6 +25,21 @@ BROWSER_LOG_DIR = Path(os.getenv("LOGIN_BROWSER_LOG_DIR", "/tmp/midvox-login"))
 
 def _env_flag(name):
     return (os.getenv(name, "") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def login_chrome_binary():
+    """Prefer real Google Chrome; Google blocks bare Chromium at sign-in."""
+    override = (os.getenv("LOGIN_CHROME_BIN", "") or "").strip()
+    if override:
+        return override
+    for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return "chromium"
+
+
+CHROME_BIN = login_chrome_binary()
 
 
 # A 512 MB container cannot run Chromium next to the bot and dashboard in
@@ -579,9 +595,9 @@ class LoginBrowser:
         self.profile = tempfile.TemporaryDirectory(prefix=f"midvox-{self.kind}-login-")
         if not HEADLESS_LOGIN:
             await self.start_display()
-        args = ["chromium", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+        args = [CHROME_BIN, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
-                "--mute-audio",
+                "--mute-audio", "--remote-allow-origins=*",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                 f"--user-data-dir={self.profile.name}", "--window-size=1100,800"]
         if HEADLESS_LOGIN:
@@ -616,7 +632,7 @@ class LoginBrowser:
             env["DISPLAY"] = self.display_name
         mode = "headless single-process" if HEADLESS_LOGIN else "headful"
         print(
-            f"[{self.kind}-login] launching {mode} Chromium "
+            f"[{self.kind}-login] launching {mode} {Path(CHROME_BIN).name} "
             f"(start timeout {BROWSER_START_TIMEOUT:.0f}s)",
             flush=True,
         )
@@ -628,8 +644,9 @@ class LoginBrowser:
         except OSError as exc:
             await self.stop()
             raise ValueError(
-                "The Railway login browser could not start (Chromium is missing: "
-                f"{exc.strerror or exc}). Check the deployment image."
+                "The Railway login browser could not start "
+                f"({Path(CHROME_BIN).name} is missing: {exc.strerror or exc}). "
+                "Check the deployment image."
             ) from exc
         self.session = ClientSession(timeout=ClientTimeout(total=8, connect=3))
         # Chromium can be slow on a shared vCPU. Bound the whole sequence so a
@@ -668,7 +685,10 @@ class LoginBrowser:
                     # ChromeDriver marks pages as automated; plain CDP normally
                     # leaves this false, but make it explicit for Google.
                     await self.command("Page.addScriptToEvaluateOnNewDocument", {
-                        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => false});",
+                        "source": (
+                            "Object.defineProperty(navigator,'webdriver',{get:()=>false});"
+                            "if(!window.chrome){window.chrome={runtime:{}};}"
+                        ),
                     })
                     if self.kind == "youtube":
                         # Account management needs no video streams or feed thumbnails.

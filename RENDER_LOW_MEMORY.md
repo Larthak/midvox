@@ -32,10 +32,11 @@ Low-memory mode:
   single-process Chromium (no Xvfb) and a 150 s startup budget, because headful
   Chromium cannot fit next to the bot in 512 MB. Slow page actions wait up to
   30 s (`LOGIN_COMMAND_TIMEOUT`) instead of closing the browser,
-- in `LOGIN_ONLY` mode, runs a real headful Chromium under Xvfb because Google
-  rejects headless sign-in with "This browser or app may not be secure". The bot
-  is off, so the window fits. If it still cannot start, use **Paste cookies**.
-  Force either mode with `LOGIN_HEADLESS=1` or `0`; tune the wait with
+- in `LOGIN_ONLY` mode, runs a real headful Google Chrome under Xvfb because
+  Google rejects headless Chromium and bare Chromium builds with "This browser
+  or app may not be secure". The bot is off, so the window fits. If it still
+  cannot start, use **Paste cookies**. Force either mode with `LOGIN_HEADLESS=1`
+  or `0`; override the binary with `LOGIN_CHROME_BIN`; tune the wait with
   `LOGIN_BROWSER_START_TIMEOUT`.
 
 ## One-time browser login on 512 MB

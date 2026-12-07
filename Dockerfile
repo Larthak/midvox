@@ -79,7 +79,6 @@ COPY dashboard/package.json ./
 RUN npm install --no-audit --no-fund
 COPY dashboard/ ./
 ARG NEXT_PUBLIC_API_URL=/api/v1
-ARG NEXT_PUBLIC_ADMIN_IDS
 ARG NEXT_PUBLIC_BRAND_NAME=MidVox
 ARG NEXT_PUBLIC_BRAND_NAME_WORD=MV
 ARG DISCORD_CLIENT_ID
@@ -123,7 +122,7 @@ RUN apt-get update \
         libatomic1 libnotify4 libnspr4 libnss3 libpulse0 libstdc++6 libx11-6 \
         libxcb1 libxcomposite1 libxdamage1 libegl1 libgl1-mesa-dri \
         libxext6 libxfixes3 libxkbcommon0 libxrandr2 libxss1 libxtst6 \
-        passwd util-linux xdg-utils xvfb chromium ffmpeg \
+        passwd util-linux xdg-utils xvfb chromium ffmpeg curl \
     && useradd --system --create-home --home-dir /home/midvox --shell /usr/sbin/nologin midvox \
     && command -v Xvfb \
     && command -v chromium \
@@ -134,6 +133,18 @@ RUN apt-get update \
          echo 'WARNING: Discord desktop runtime is not present; the optional presence sidecar is disabled for this image.' >&2; \
        fi \
     && rm -rf /var/lib/apt/lists/*
+
+# Google's sign-in page rejects bare Chromium builds with "This browser or app
+# may not be secure". Install real Google Chrome for the one-time login browser.
+# Best effort: the image still builds with Chromium if the download fails.
+RUN curl -fsSL --retry 3 -o /tmp/google-chrome.deb \
+        https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/google-chrome.deb \
+    && rm -f /tmp/google-chrome.deb \
+    && rm -rf /var/lib/apt/lists/* \
+    && command -v google-chrome-stable \
+    || echo 'WARNING: Google Chrome install failed; the login browser will fall back to Chromium.' >&2
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
