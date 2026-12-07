@@ -128,6 +128,100 @@ def instagram_browser_cookies(contents):
     return cookies
 
 
+_GOOGLE_AUTH_COOKIES = {
+    "SID", "HSID", "SSID", "APISID", "SAPISID", "LOGIN_INFO",
+    "__Secure-1PSID", "__Secure-1PAPISID", "__Secure-1PSIDTS",
+    "__Secure-3PSID", "__Secure-3PAPISID", "__Secure-3PSIDTS",
+}
+
+
+def _cookie_domain_matches(domain, kind, name=""):
+    domain = str(domain or "").lstrip(".").lower()
+    if not domain:
+        return True
+    if kind == "instagram":
+        return domain == "instagram.com" or domain.endswith(".instagram.com")
+    if domain == "youtube.com" or domain.endswith(".youtube.com"):
+        return True
+    # Sign-in cookies live on google.com; other Google cookies would only make
+    # the request header larger.
+    return domain in ("google.com", "www.google.com") and name in _GOOGLE_AUTH_COOKIES
+
+
+def normalize_cookie_header(raw, kind):
+    """Convert a pasted Cookie header, JSON export, or cookies.txt to a header."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Paste a Cookie header or cookies.txt file first.")
+    if text.lower().startswith("cookie:"):
+        text = text.split(":", 1)[1].strip()
+
+    if "\n" not in text and ";" not in text and "=" not in text.rstrip("="):
+        try:
+            decoded = base64.b64decode(text, validate=True).decode("utf-8").strip()
+        except (ValueError, UnicodeDecodeError):
+            decoded = ""
+        if decoded and ("\t" in decoded or decoded.startswith(("[", "{"))):
+            text = decoded
+
+    if text.startswith(("[", "{")):
+        try:
+            payload = json.loads(text)
+        except ValueError as exc:
+            raise ValueError("That JSON cookie export could not be parsed.") from exc
+        if isinstance(payload, dict):
+            payload = payload.get("cookies", [])
+        if not isinstance(payload, list):
+            raise ValueError("That JSON export does not contain a cookie list.")
+        pairs = []
+        for cookie in payload:
+            if not isinstance(cookie, dict):
+                continue
+            name = str(cookie.get("name") or "").strip()
+            value = cookie.get("value")
+            if not name or value is None:
+                continue
+            if not _cookie_domain_matches(cookie.get("domain"), kind, name):
+                continue
+            pairs.append(f"{name}={value}")
+        if not pairs:
+            raise ValueError(f"No {kind} cookies were found in that JSON export.")
+        text = "; ".join(pairs)
+    elif "\t" in text:
+        pairs = []
+        for line in text.splitlines():
+            line = line.rstrip("\r")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            name, value = parts[5].strip(), parts[6].strip()
+            if not name or not value:
+                continue
+            if not _cookie_domain_matches(parts[0], kind, name):
+                continue
+            pairs.append(f"{name}={value}")
+        if not pairs:
+            raise ValueError(f"No {kind} cookies were found in that cookie file.")
+        text = "; ".join(pairs)
+    elif "=" not in text:
+        raise ValueError("Paste a Cookie header (name=value; ...) or a cookies.txt file.")
+
+    text = " ".join(text.split())
+    names = {
+        part.split("=", 1)[0].strip()
+        for part in text.split(";")
+        if "=" in part
+    }
+    if kind == "instagram":
+        if "sessionid" not in names:
+            raise ValueError("That does not look like an Instagram session (sessionid is missing).")
+    elif not names & _GOOGLE_AUTH_COOKIES:
+        raise ValueError("That does not look like a signed-in YouTube session (SID is missing).")
+    return text
+
+
 class LoginBrowser:
     def __init__(self, kind="youtube"):
         self.kind = kind
@@ -270,15 +364,17 @@ class LoginBrowser:
 
     @staticmethod
     def restart_cobalt():
+        """Restart Cobalt so it reloads cookies; return False when it is off."""
         pid_path = Path("/tmp/midvox-cobalt.pid")
         try:
             pid = int(pid_path.read_text())
             command = Path(f"/proc/{pid}/cmdline").read_bytes()
         except (OSError, ValueError):
-            raise ValueError("Session saved, but Cobalt is not running to load it.")
+            return False
         if b"src/cobalt.js" not in command:
-            raise ValueError("Session saved, but Cobalt must be restarted to load it.")
+            return False
         os.kill(pid, signal.SIGTERM)  # start.sh restarts only Cobalt.
+        return True
 
     async def screenshot(self):
         # Chromium can briefly refuse capture during the first navigation.
@@ -537,7 +633,7 @@ class LoginBrowser:
                     await self.stop()
                 elif action == "status":
                     return web.json_response(self.login_status())
-                elif not self.socket:
+                elif action != "paste" and not self.socket:
                     raise BrowserUnavailable("Open the login browser first.")
                 elif action == "click":
                     point = {"x": max(0, min(1099, float(data["x"]))),
@@ -625,9 +721,38 @@ class LoginBrowser:
                         backed_up = False
                     if not backed_up:
                         raise ValueError("Session saved in this container, but the encrypted MongoDB backup failed. Keep this browser open and retry Save session after checking the database connection.")
-                    self.restart_cobalt()
+                    restarted = self.restart_cobalt()
                     await self.stop()
-                    return web.json_response({"message": f"{label} session saved and encrypted in MongoDB. It restores after redeploys or hosting changes when you keep the same database, NEXTAUTH_SECRET, and primary OWNER_IDS entry. Cobalt is restarting."})
+                    tail = (
+                        "Cobalt is restarting."
+                        if restarted else
+                        "yt-dlp will use the new session on the next download."
+                    )
+                    return web.json_response({"message": f"{label} session saved and encrypted in MongoDB. It restores after redeploys or hosting changes when you keep the same database, NEXTAUTH_SECRET, and primary OWNER_IDS entry. {tail}"})
+                elif action == "paste":
+                    if self.kind == "discord":
+                        raise ValueError("Discord sign-in needs the browser, not pasted cookies.")
+                    header = normalize_cookie_header(data.get("cookies"), self.kind)
+                    self.save_cookie_header(self.kind, header)
+                    try:
+                        from youtube_session_store import transfer
+                        backed_up = await asyncio.to_thread(transfer, kind=self.kind)
+                    except Exception:
+                        backed_up = False
+                    if not backed_up:
+                        raise ValueError(
+                            "Cookies were saved in this container, but the encrypted "
+                            "MongoDB backup failed. Downloads work until the next "
+                            "redeploy; check the database and paste again."
+                        )
+                    restarted = self.restart_cobalt()
+                    label = "Instagram" if self.kind == "instagram" else "YouTube"
+                    tail = (
+                        "Cobalt is restarting."
+                        if restarted else
+                        "yt-dlp will use them on the next download."
+                    )
+                    return web.json_response({"message": f"{label} cookies saved and encrypted in MongoDB. {tail}"})
                 else:
                     raise ValueError("Unsupported action")
                 return web.json_response(self.login_status())

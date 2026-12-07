@@ -70,10 +70,13 @@ The bot logs the route, the server budget, and the final reason:
 [InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
 ```
 
-- `Sign in to confirm you're not a bot` → `WARP=1` is missing or the WARP
-  tunnel failed.
+- `Sign in to confirm you're not a bot` → the saved YouTube session expired or
+  `WARP=1` is missing/tunnel failed. Refresh it without the browser: open
+  **Admin Panel → YouTube login**, paste the `Cookie` request header from a
+  signed-in youtube.com tab (or a Netscape `cookies.txt`), and save. The same
+  form exists for Instagram. `YOUTUBE_COOKIES` remains an alternative.
 - Instagram "blocking anonymous Reel downloads" → save an Instagram login from
-  the dashboard, or add `INSTAGRAM_COOKIES`.
+  the dashboard, paste its cookies, or add `INSTAGRAM_COOKIES`.
 - `all download routes failed ... container: 480 MB` → you are at the memory
   ceiling; reduce `MEDIA_SOURCE_MAX_BYTES` or disable compression.
 - If Render restarts instead of logging a failure, the container ran out of

@@ -15,7 +15,7 @@ async function browserProxy(req: NextRequest) {
   }
   try {
     const body = req.method === "POST" ? await req.text() : undefined;
-    if (body && body.length > 8192) {
+    if (body && body.length > 65536) {
       return NextResponse.json({ detail: "Browser action is too large." }, { status: 400 });
     }
     const loginBase = `http://127.0.0.1:${process.env.YT_LOGIN_PORT || "8082"}`;
