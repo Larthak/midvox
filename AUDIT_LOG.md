@@ -32,7 +32,7 @@ and kicks.
 - Nickname, role, and timeout changes
 - Channel create/delete and name/topic/slowmode changes
 - Role create/delete and name/colour/permission changes
-- Command usage, with the invoking message
+- Command usage (prefix and slash), with the invoking message or channel
 
 Every embed includes the guild name and ID, and a timestamp. Deletes include the
 author, channel, message ID, content, attachments, and a jump link.

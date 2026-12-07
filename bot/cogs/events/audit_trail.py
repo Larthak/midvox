@@ -435,6 +435,22 @@ class AuditTrail(commands.Cog):
             ],
         )
 
+    @commands.Cog.listener()
+    async def on_app_command_completion(self, interaction: discord.Interaction, command):
+        if interaction.guild is None:
+            return
+        name = getattr(command, "qualified_name", None) or getattr(command, "name", "unknown")
+        self._log(
+            interaction.guild,
+            "Slash Command Used",
+            BLURPLE,
+            [
+                ("Command", f"`/{name}`", True),
+                ("User", _user(interaction.user), True),
+                ("Channel", getattr(interaction.channel, "mention", None) or "unknown", True),
+            ],
+        )
+
 
 class _FakeUser:
     """Minimal adapter so an author dict can be formatted like a user."""
