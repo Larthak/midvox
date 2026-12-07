@@ -17,12 +17,12 @@ MIDVOX_LOW_MEMORY=1
 Low-memory mode:
 
 - disables the resident local Cobalt sidecar (the largest consumer),
-- disables ffmpeg compression,
+- keeps ffmpeg compression, but narrows it to 480p → 360p on one thread,
+- allows a source up to 25 MB so a Reel can be fetched and re-encoded,
 - caps the dashboard Node heap at 96 MB,
 - skips the optional bump worker,
-- limits media downloads to a source that already fits Discord's upload limit,
 - caps YouTube at 480p, stepping down to 360p/240p when a larger file will not
-  fit, so the download usually needs no re-encode.
+  fit, so YouTube usually needs no re-encode.
 
 YouTube then downloads with `yt-dlp` using the local PoToken server and, when
 `WARP=1`, the WARP egress. Instagram uses its own API/embed routes.
@@ -31,12 +31,30 @@ YouTube then downloads with `yt-dlp` using the local PoToken server and, when
 
 - YouTube is capped at 480p. Raise it with
   `MIDVOX_LOW_MEMORY_MAX_HEIGHT=720` (more memory is used).
-- Videos that cannot fit Discord's upload limit without compression fail with a
-  clear "too large" message instead of spawning ffmpeg.
+- Compression is slower on a low-CPU instance. The default budget is 480p/360p
+  on one thread with a 240 s timeout. Tune it with
+  `MEDIA_COMPRESSION_HEIGHTS`, `MEDIA_COMPRESSION_THREADS`, and
+  `MEDIA_COMPRESSION_TIMEOUT`.
+- If compression itself runs out of memory, set
+  `MEDIA_DISABLE_COMPRESSION=1`. Media larger than Discord's limit will then
+  fail with a "too large" message instead of being encoded.
 - Auto-bump is off. Set `BUMP_ENABLED=1` to run it; it may still run out of
   memory on a 512 MB instance.
 - Local Cobalt is off. Set `COBALT_ENABLED=1` to force it on; it may still run
   out of memory.
+
+## Diagnosing a failed download
+
+The bot logs one line per route and a final line with the reason, for example:
+
+```
+[InstaDL] yt-dlp returned no media for youtube (Sign in to confirm you're not a bot)
+[InstaDL] all download routes failed for <url> (yt-dlp: ..., cobalt: not tried)
+[InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
+```
+
+If Render restarts instead of logging a failure, the container ran out of
+memory. Lower `MEDIA_SOURCE_MAX_BYTES` or set `MEDIA_DISABLE_COMPRESSION=1`.
 
 ## Optional hosted fallback
 
@@ -51,4 +69,5 @@ COBALT_HOSTED_PROVIDERS=[{"url":"https://cobalt.example.com","api_key":"optional
 
 Upgrade the Render service to an always-on instance with at least **2 GB of
 RAM** (Render Standard or higher), then remove `MIDVOX_LOW_MEMORY`. Local
-Cobalt, compression, 1080p YouTube, and the bump worker come back automatically.
+Cobalt, full compression, 1080p YouTube, and the bump worker come back
+automatically.

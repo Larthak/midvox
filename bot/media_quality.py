@@ -15,13 +15,60 @@ def upload_budget(configured, guild_limit=None):
 def compression_disabled():
     """Whether the deployment cannot afford an ffmpeg re-encode.
 
-    A 512 MB container has to keep the bot, dashboard, and downloader resident,
-    so low-memory mode refuses to spawn ffmpeg and only uploads a source that
-    already fits.
+    Compression is the only way an oversized Reel can be delivered, so it is on
+    by default. Low-memory deployments keep it but ask for one thread and fewer
+    height attempts instead of failing every large file.
     """
     return (os.getenv("MEDIA_DISABLE_COMPRESSION") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def compression_settings():
+    """Resolve the encode budget from the environment.
+
+    Returns ``(heights, threads, timeout)``. A 512 MB instance cannot afford the
+    default four-attempt ladder, so low-memory mode narrows it to 480p then
+    360p and runs a single ffmpeg thread.
+    """
+    heights = []
+    raw_heights = os.getenv("MEDIA_COMPRESSION_HEIGHTS", "720,540,480,360")
+    for part in raw_heights.split(","):
+        try:
+            value = int(part.strip())
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in heights:
+            heights.append(value)
+    if not heights:
+        heights = [720, 540, 480, 360]
+
+    try:
+        threads = int(os.getenv("MEDIA_COMPRESSION_THREADS", "2"))
+    except (TypeError, ValueError):
+        threads = 2
+    try:
+        timeout = int(os.getenv("MEDIA_COMPRESSION_TIMEOUT", "180"))
+    except (TypeError, ValueError):
+        timeout = 180
+    return heights, max(1, threads), max(30, timeout)
+
+
+def memory_usage_mb():
+    """Current resident set size in MiB, or None when it cannot be read."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import resource
+        # macOS reports bytes here; Linux is already handled above.
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
+    except (ImportError, OSError):
+        return None
 
 
 def source_cap(limit):
@@ -218,6 +265,8 @@ def compress_to_budget(path, limit):
         return None
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return None
+    heights, threads, timeout = compression_settings()
+    before = memory_usage_mb()
     try:
         probe = subprocess.run([
             "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -241,7 +290,15 @@ def compress_to_budget(path, limit):
     if audio_bitrate < 24_000 or video_bitrate < 64_000:
         return None
 
-    for height in (720, 540, 480, 360):
+    if before is not None:
+        print(
+            f"[InstaDL] compressing {duration:.0f}s video at {heights} with "
+            f"{threads} thread(s); RSS before: {before:.0f} MB"
+        )
+    else:
+        print(f"[InstaDL] compressing {duration:.0f}s video at {heights}")
+
+    for height in heights:
         output = None
         try:
             handle, output = tempfile.mkstemp(prefix="instadl_discord_", suffix=".mp4")
@@ -252,12 +309,15 @@ def compress_to_budget(path, limit):
                 "-vf", f"scale=trunc(min({height}\\,iw)/2)*2:-2,fps=30",
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                 "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate),
-                "-bufsize", str(video_bitrate * 2), "-threads", "2",
+                "-bufsize", str(video_bitrate * 2), "-threads", str(threads),
                 "-map", "0:a:0?", "-c:a", "aac", "-b:a", str(audio_bitrate),
                 "-movflags", "+faststart", output,
-            ], capture_output=True, check=True, timeout=120)
+            ], capture_output=True, check=True, timeout=timeout)
             if 0 < os.path.getsize(output) <= limit:
                 result, output = output, None
+                after = memory_usage_mb()
+                if after is not None:
+                    print(f"[InstaDL] compression finished; RSS after: {after:.0f} MB")
                 return result
             print(f"[InstaDL] {height}p encode still exceeded the upload budget")
         except (OSError, ValueError, subprocess.SubprocessError) as error:

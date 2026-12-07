@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 from media_quality import (
     compress_to_budget,
+    compression_settings,
     download_fitting_video,
     download_youtube_video,
     fitting_formats,
@@ -186,6 +187,23 @@ class MediaQualityTests(unittest.TestCase):
     def test_compression_can_be_disabled_for_low_memory(self):
         with patch.dict(os.environ, {"MEDIA_DISABLE_COMPRESSION": "1"}):
             self.assertIsNone(compress_to_budget("missing.mp4", 9_500_000))
+
+    def test_compression_settings_are_configurable(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(compression_settings(), ([720, 540, 480, 360], 2, 180))
+        with patch.dict(os.environ, {
+            "MEDIA_COMPRESSION_HEIGHTS": "480, 360,480",
+            "MEDIA_COMPRESSION_THREADS": "1",
+            "MEDIA_COMPRESSION_TIMEOUT": "240",
+        }):
+            self.assertEqual(compression_settings(), ([480, 360], 1, 240))
+        with patch.dict(os.environ, {
+            "MEDIA_COMPRESSION_HEIGHTS": "invalid",
+            "MEDIA_COMPRESSION_THREADS": "0",
+            "MEDIA_COMPRESSION_TIMEOUT": "5",
+        }):
+            # Bad values fall back to sane defaults instead of breaking encode.
+            self.assertEqual(compression_settings(), ([720, 540, 480, 360], 1, 30))
 
 
 if __name__ == "__main__":

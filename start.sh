@@ -76,23 +76,29 @@ ROOT="$(pwd)"
 
 # Reduced-memory mode for 512 MB instances. The resident local Cobalt runtime
 # is the largest consumer, so low-memory mode leaves it off and lets yt-dlp (or
-# a configured hosted Cobalt provider) handle downloads. The dashboard heap is
-# capped and the optional bump worker stays off unless explicitly enabled.
+# a configured hosted Cobalt provider) handle downloads. Compression stays on,
+# because refusing every file above Discord's limit fails most Reels, but it is
+# narrowed to two height attempts on a single ffmpeg thread. The dashboard heap
+# is capped and the optional bump worker stays off unless explicitly enabled.
 LOW_MEMORY="${MIDVOX_LOW_MEMORY:-${LOW_MEMORY:-0}}"
 export MIDVOX_LOW_MEMORY="$LOW_MEMORY"
 if [ "$LOW_MEMORY" = "1" ]; then
   if [ "${COBALT_ENABLED:-0}" != "1" ]; then
     export COBALT_DISABLED=1
   fi
-  export MEDIA_DISABLE_COMPRESSION="${MEDIA_DISABLE_COMPRESSION:-1}"
-  export MEDIA_SOURCE_MAX_BYTES="${MEDIA_SOURCE_MAX_BYTES:-9500000}"
+  # Allow a normal Reel to be fetched so it can be re-encoded to fit. A hard
+  # 9.5 MB cap made Instagram refuse the download before ffmpeg could help.
+  export MEDIA_SOURCE_MAX_BYTES="${MEDIA_SOURCE_MAX_BYTES:-25000000}"
+  export MEDIA_COMPRESSION_HEIGHTS="${MEDIA_COMPRESSION_HEIGHTS:-480,360}"
+  export MEDIA_COMPRESSION_THREADS="${MEDIA_COMPRESSION_THREADS:-1}"
+  export MEDIA_COMPRESSION_TIMEOUT="${MEDIA_COMPRESSION_TIMEOUT:-240}"
   export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
   # Cap the Node runtime that yt-dlp spawns for YouTube's JS challenges. The
   # dashboard and Cobalt set their own NODE_OPTIONS inline, so this only
   # bounds the transient yt-dlp helper.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=128}"
   export DASHBOARD_NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=96}"
-  echo "Low-memory mode: local Cobalt, compression, and the bump worker are off by default."
+  echo "Low-memory mode: local Cobalt and the bump worker are off; compression is bounded to 480p/360p."
 fi
 
 # Run the optional bump worker independently. Its own bounded validation and
