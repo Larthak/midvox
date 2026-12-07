@@ -35,6 +35,23 @@ Low-memory mode:
   on the same page. Force the old browser with `LOGIN_HEADLESS=0`; tune the wait
   with `LOGIN_BROWSER_START_TIMEOUT`.
 
+## One-time browser login on 512 MB
+
+Chromium cannot share the free instance with the bot. For the single login that
+saves the cookies:
+
+1. Add `LOGIN_ONLY=1` to the Render service environment and let it redeploy.
+   In this mode the bot, bump worker, WARP, Cobalt and YouTube session server
+   stay off; only the dashboard and the login sidecar run.
+2. Open `https://<service>.onrender.com/dashboard/youtube-login`
+   (or `/dashboard/instagram-login`).
+3. Open the browser, sign in, then press **Save session and close**.
+4. Remove `LOGIN_ONLY` and redeploy. The saved session is restored from MongoDB
+   at boot and the bot downloads with it; the browser is not needed again.
+
+Keep the same `MONGO_URI`, `NEXTAUTH_SECRET`, and primary `OWNER_IDS` entry so
+the encrypted session can be decrypted after the redeploy.
+
 ## Quality and upload limits
 
 The bot reads each server's real upload limit (`10 MB`, `25 MB`, `50 MB`,

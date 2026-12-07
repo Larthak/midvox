@@ -37,7 +37,7 @@ fi
 # runtime configuration. The dashboard proxy injects DASHBOARD_API_KEY
 # server-side, so no NEXT_PUBLIC_ copy of the key is needed.
 REQUIRED_ENV=(
-  TOKEN OWNER_IDS DASHBOARD_API_KEY
+  TOKEN OWNER_IDS DASHBOARD_API_KEY MONGO_URI
   NEXTAUTH_SECRET DISCORD_CLIENT_ID DISCORD_CLIENT_SECRET
 )
 MISSING_ENV=()
@@ -104,6 +104,16 @@ if [ "$LOW_MEMORY" = "1" ]; then
   echo "Low-memory mode: local Cobalt and the bump worker are off; compression is bounded to 480p/360p."
 fi
 
+# One-time browser login mode. Keep only the dashboard and the login sidecar
+# running so Chromium has the whole instance. Sign in once, press "Save
+# session", then remove LOGIN_ONLY and redeploy; the session is restored from
+# MongoDB at the next boot and the browser is never needed again.
+LOGIN_ONLY="${LOGIN_ONLY:-0}"
+if [ "$LOGIN_ONLY" = "1" ]; then
+  export LOGIN_HEADLESS="${LOGIN_HEADLESS:-1}"
+  echo "Login-only mode: bot, bump worker, WARP, Cobalt and the YouTube session server are disabled."
+fi
+
 # Run the optional bump worker independently. Its own bounded validation and
 # reconnect handling cannot delay the main bot, dashboard, or downloader.
 export USER_DESKTOP_READY_FILE=/tmp/midvox-user-desktop-ready
@@ -119,7 +129,7 @@ timeout 40s python /opt/youtube-session/youtube_session_store.py || echo "WARNIN
 # low-memory mode; only the heavy Electron desktop client is suppressed. Set
 # BUMP_ENABLED=0 to turn the worker off completely.
 RUN_BUMP=1
-if [ "${BUMP_ENABLED:-1}" = "0" ]; then
+if [ "${BUMP_ENABLED:-1}" = "0" ] || [ "$LOGIN_ONLY" = "1" ]; then
   RUN_BUMP=0
 fi
 if [ "$LOW_MEMORY" = "1" ]; then
@@ -193,13 +203,20 @@ EOF
 # A locally generated PoToken is designed for the same datacenter IP used by
 # Cobalt. WARP remains an opt-in fallback, because its shared proxy can accept
 # token generation yet fail the later media fetch.
-if [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
+if [ "$LOGIN_ONLY" = "1" ]; then
+  unset COBALT_PROXY_URL
+  echo "Login-only mode: the login browser uses Render's direct egress."
+elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
   setup_warp || true
 else
   unset COBALT_PROXY_URL
   echo "Cobalt egress: Railway direct IP with matching local YouTube session."
 fi
 
+if [ "$LOGIN_ONLY" = "1" ]; then
+  YT_SESSION_PID=""
+  echo "Login-only mode: YouTube session generator is off."
+else
 # Generate YouTube's short-lived Proof-of-Origin token locally without account
 # cookies or a second browser. The API is loopback-only and never logs tokens.
 if [ ! -f /opt/youtube-session/server.py ] || ! command -v bgutil-pot >/dev/null 2>&1; then
@@ -271,12 +288,18 @@ if [ "$YT_SESSION_READY" -ne 1 ]; then
   tail -n 40 "$ROOT/yt-session.log" 2>/dev/null || true
 fi
 
+fi
+
 # Cobalt runs locally in this same Railway container. Its processing runtime
 # stays private and the bot talks to it over loopback; no second Railway
 # service or public Cobalt API key is needed.
 export COBALT_API_URL="http://127.0.0.1:9000"
 RUN_COBALT=1
-if [ "${COBALT_DISABLED:-0}" = "1" ] && [ "${COBALT_ENABLED:-0}" != "1" ]; then
+if [ "$LOGIN_ONLY" = "1" ]; then
+  RUN_COBALT=0
+  export COBALT_DISABLED=1
+  echo "Login-only mode: local Cobalt is off."
+elif [ "${COBALT_DISABLED:-0}" = "1" ] && [ "${COBALT_ENABLED:-0}" != "1" ]; then
   RUN_COBALT=0
   echo "Local Cobalt disabled; YouTube uses yt-dlp and hosted Cobalt."
 fi
@@ -382,7 +405,7 @@ else
   COBALT_PID=""
 fi
 
-if [ -n "${TOKEN:-}" ]; then
+if [ -n "${TOKEN:-}" ] && [ "$LOGIN_ONLY" != "1" ]; then
   # â”€â”€ Application emoji sync â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   # Every Discord application owns its emoji IDs. Sync before importing cogs
   # so commands work immediately when the active bot credential changes.
@@ -425,7 +448,11 @@ if [ -n "${TOKEN:-}" ]; then
     sleep 2
   done
 else
-  echo "WARNING: MidVox Discord client skipped because no valid bot credential is configured." >&2
+  if [ "$LOGIN_ONLY" = "1" ]; then
+    echo "Login-only mode: MidVox bot is not running."
+  else
+    echo "WARNING: MidVox Discord client skipped because no valid bot credential is configured." >&2
+  fi
   BOT_PID=""
 fi
 
@@ -437,6 +464,10 @@ NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=128}" \
 DASHBOARD_PID=$!
 
 echo "=== MidVox running ==="
+if [ "$LOGIN_ONLY" = "1" ]; then
+  echo "LOGIN-ONLY MODE: open ${NEXTAUTH_URL:-http://localhost:$PORT}/dashboard/youtube-login"
+  echo "After saving the session, remove LOGIN_ONLY and redeploy."
+fi
 echo "Bot PID: $BOT_PID"
 echo "Dashboard PID: $DASHBOARD_PID"
 echo "Cobalt PID: $COBALT_PID"
