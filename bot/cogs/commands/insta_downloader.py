@@ -583,9 +583,11 @@ class InstaDownloader(commands.Cog):
                 # oversized rendition cannot fail the link.
                 for height in heights:
                     options = {**pot_options, "format": youtube_format(height)}
-                    add(options)
                     if cookie_file:
+                        # Prefer the authenticated attempt first: Render's
+                        # datacenter IP is usually rejected without it.
                         add({**options, "cookiefile": cookie_file})
+                    add(options)
             else:
                 # Public Shorts first use the cookie-free BotGuard session so
                 # a stale owner cookie can never block them.
@@ -610,6 +612,11 @@ class InstaDownloader(commands.Cog):
                 add({**base, "cookiefile": cookie_file})
 
         last_error = None
+        auth_failures = 0
+        auth_markers = (
+            "sign in", "not a bot", "confirm you", "page needs to be reloaded",
+            "login required", "cookies for the authentication",
+        )
         for options in attempts:
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
@@ -632,6 +639,23 @@ class InstaDownloader(commands.Cog):
             except Exception as error:
                 last_error = error
                 print(f"[InstaDL] yt-dlp attempt failed for {url}: {error}")
+                lowered = str(error).lower()
+                if source == "youtube" and any(
+                    marker in lowered for marker in auth_markers
+                ):
+                    auth_failures += 1
+                    # A login/IP block is not format specific: once both the
+                    # cookie-backed and cookie-free attempts fail, lower
+                    # heights only waste several more minutes.
+                    if auth_failures >= (2 if cookie_file else 1):
+                        print(
+                            "[InstaDL] YouTube rejected this session/IP; "
+                            "skipping lower qualities "
+                            "(refresh YOUTUBE_COOKIES or check WARP)"
+                        )
+                        break
+                else:
+                    auth_failures = 0
 
         if last_error:
             reason = str(last_error).strip()[:300]

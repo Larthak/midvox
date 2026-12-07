@@ -83,6 +83,7 @@ from .events.greet2 import greet
 from .events.mention import Mention
 from .events.react import React
 from .events.autoreact import AutoReactListener
+from .events.audit_trail import AuditTrail
 #from .events.topgg import TopGG
 from .events.ai import AIResponses
 from .events.stickymessage import StickyMessageListener
@@ -217,6 +218,7 @@ async def setup(bot: midvox):
  # await bot.add_cog(Map(bot))
   await bot.add_cog(TicketCog(bot))
   await bot.add_cog(Logging(bot))
+  await bot.add_cog(AuditTrail(bot))
   await bot.add_cog(QR(bot))
   await bot.add_cog(VanityRoles(bot))
   await bot.add_cog(ReactionRoles(bot))

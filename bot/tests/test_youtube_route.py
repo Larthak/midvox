@@ -55,11 +55,13 @@ class YouTubeRouteTests(unittest.TestCase):
             sys.modules["yt_dlp"] = self.previous
         self.folder.cleanup()
 
-    def download(self, result=None):
+    def download(self, result=None, error=None):
         self.youtube_calls = []
 
         def fake_youtube(*_args, **kwargs):
             self.youtube_calls.append(kwargs)
+            if error is not None:
+                raise error
             return self.path if result is None else result
 
         namespace = {
@@ -149,6 +151,20 @@ class YouTubeRouteTests(unittest.TestCase):
         formats = [options["format"] for options in FakeYoutubeDL.calls]
         for expected, fmt in zip((720, 480, 360, 240), formats):
             self.assertIn(f"height<={expected}", fmt)
+
+    def test_youtube_auth_failure_stops_height_retries(self):
+        with patch.dict(os.environ, {
+            "YOUTUBE_SESSION_SERVER": "http://127.0.0.1:8081/",
+            "COBALT_PROXY_URL": "",
+            "MIDVOX_LOW_MEMORY": "1",
+        }):
+            result = self.download(
+                error=RuntimeError("Sign in to confirm you're not a bot"),
+            )
+        self.assertEqual(result, (None, "Sign in to confirm you're not a bot"))
+        # Without cookies one auth failure is enough; lower heights cannot fix
+        # an account/IP block and would only spend another few minutes.
+        self.assertEqual(len(FakeYoutubeDL.calls), 1)
 
 
 if __name__ == "__main__":
