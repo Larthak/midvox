@@ -134,7 +134,7 @@ class YouTubeRouteTests(unittest.TestCase):
             result = self.download()
         self.assertEqual(result, (self.path, None))
         first = FakeYoutubeDL.calls[0]
-        self.assertIn("height<=480", first["format"])
+        self.assertIn("height<=720", first["format"])
         self.assertEqual(first["max_filesize"], 9_500_000)
         self.assertEqual(self.youtube_calls[0]["compress"], False)
 
@@ -147,9 +147,8 @@ class YouTubeRouteTests(unittest.TestCase):
             result = self.download(result=False)
         self.assertEqual(result, (None, None))
         formats = [options["format"] for options in FakeYoutubeDL.calls]
-        self.assertIn("height<=480", formats[0])
-        self.assertIn("height<=360", formats[1])
-        self.assertIn("height<=240", formats[2])
+        for expected, fmt in zip((720, 480, 360, 240), formats):
+            self.assertIn(f"height<={expected}", fmt)
 
 
 if __name__ == "__main__":

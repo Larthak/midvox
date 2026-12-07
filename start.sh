@@ -92,6 +92,9 @@ if [ "$LOW_MEMORY" = "1" ]; then
   export MEDIA_COMPRESSION_HEIGHTS="${MEDIA_COMPRESSION_HEIGHTS:-480,360}"
   export MEDIA_COMPRESSION_THREADS="${MEDIA_COMPRESSION_THREADS:-1}"
   export MEDIA_COMPRESSION_TIMEOUT="${MEDIA_COMPRESSION_TIMEOUT:-240}"
+  # Skip an encode that would push the 512 MB container over the edge. The
+  # caller then reports "too large" instead of Render killing the bot.
+  export MEDIA_COMPRESSION_MAX_CONTAINER_MB="${MEDIA_COMPRESSION_MAX_CONTAINER_MB:-380}"
   export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
   # Cap the Node runtime that yt-dlp spawns for YouTube's JS challenges. The
   # dashboard and Cobalt set their own NODE_OPTIONS inline, so this only

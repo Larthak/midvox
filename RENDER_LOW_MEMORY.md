@@ -8,35 +8,49 @@ needs more than that, so Render kills the container with:
 Ran out of memory (used over 512MB) while running your code.
 ```
 
-Set this variable in the Render service to switch to the reduced-memory mode:
+Set these variables in the Render service:
 
 ```env
 MIDVOX_LOW_MEMORY=1
+WARP=1
 ```
+
+`WARP=1` matters: Render's datacenter IP is rejected by YouTube and Instagram
+without a different egress.
 
 Low-memory mode:
 
 - disables the resident local Cobalt sidecar (the largest consumer),
 - keeps ffmpeg compression, but narrows it to 480p → 360p on one thread,
+- skips an encode when the container is already near 512 MB,
 - allows a source up to 25 MB so a Reel can be fetched and re-encoded,
 - caps the dashboard Node heap at 96 MB,
 - keeps the lightweight account/bump worker but never the Electron desktop app,
-- caps YouTube at 480p, stepping down to 360p/240p when a larger file will not
-  fit, so YouTube usually needs no re-encode.
+- caps YouTube at 720p, stepping down to 480p/360p/240p only when the file
+  would exceed the server's upload limit.
 
-YouTube then downloads with `yt-dlp` using the local PoToken server and, when
-`WARP=1`, the WARP egress. Instagram uses its own API/embed routes.
+## Quality and upload limits
+
+The bot reads each server's real upload limit (`10 MB`, `25 MB`, `50 MB`,
+`100 MB`, depending on boosts). So on a boosted server a 720p Short is kept
+when it fits, and only steps down when it is too large. Nothing is clamped to
+the old 9.5 MB default.
+
+Set `DISCORD_UPLOAD_LIMIT` only if you want a hard ceiling lower than the
+server limit. Set `MIDVOX_LOW_MEMORY_MAX_HEIGHT=1080` to allow 1080p (more
+memory and CPU).
 
 ## Trade-offs
 
-- YouTube is capped at 480p. Raise it with
-  `MIDVOX_LOW_MEMORY_MAX_HEIGHT=720` (more memory is used).
 - Compression is slower on a low-CPU instance. The default budget is 480p/360p
   on one thread with a 240 s timeout. Tune it with
   `MEDIA_COMPRESSION_HEIGHTS`, `MEDIA_COMPRESSION_THREADS`, and
   `MEDIA_COMPRESSION_TIMEOUT`.
+- The container memory guard (`MEDIA_COMPRESSION_MAX_CONTAINER_MB`, default
+  `380`) refuses an encode that would risk an out-of-memory kill. The user then
+  gets a "too large" message instead of a restart.
 - If compression itself runs out of memory, set
-  `MEDIA_DISABLE_COMPRESSION=1`. Media larger than Discord's limit will then
+  `MEDIA_DISABLE_COMPRESSION=1`. Media larger than the server limit will then
   fail with a "too large" message instead of being encoded.
 - Auto-bump runs through the lightweight account Gateway (~40 MB). It needs a
   saved Discord login (Admin Panel → Discord login) or `USER_TOKEN`, plus
@@ -47,21 +61,27 @@ YouTube then downloads with `yt-dlp` using the local PoToken server and, when
 
 ## Diagnosing a failed download
 
-The bot logs one line per route and a final line with the reason, for example:
+The bot logs the route, the server budget, and the final reason:
 
 ```
+[InstaDL] youtube upload budget 49.0 MB (guild limit 50000000)
 [InstaDL] yt-dlp returned no media for youtube (Sign in to confirm you're not a bot)
-[InstaDL] all download routes failed for <url> (yt-dlp: ..., cobalt: not tried)
+[InstaDL] all download routes failed for <url> (yt-dlp: ..., cobalt: not tried, container: 372 MB)
 [InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
 ```
 
-If Render restarts instead of logging a failure, the container ran out of
-memory. Lower `MEDIA_SOURCE_MAX_BYTES` or set `MEDIA_DISABLE_COMPRESSION=1`.
+- `Sign in to confirm you're not a bot` → `WARP=1` is missing or the WARP
+  tunnel failed.
+- Instagram "blocking anonymous Reel downloads" → save an Instagram login from
+  the dashboard, or add `INSTAGRAM_COOKIES`.
+- `all download routes failed ... container: 480 MB` → you are at the memory
+  ceiling; reduce `MEDIA_SOURCE_MAX_BYTES` or disable compression.
+- If Render restarts instead of logging a failure, the container ran out of
+  memory.
 
 ## Optional hosted fallback
 
-If `yt-dlp` is rejected by YouTube from the Render IP, add a Cobalt endpoint
-you control:
+If `yt-dlp` is rejected from the Render IP, add a Cobalt endpoint you control:
 
 ```env
 COBALT_HOSTED_PROVIDERS=[{"url":"https://cobalt.example.com","api_key":"optional"}]
@@ -71,5 +91,5 @@ COBALT_HOSTED_PROVIDERS=[{"url":"https://cobalt.example.com","api_key":"optional
 
 Upgrade the Render service to an always-on instance with at least **2 GB of
 RAM** (Render Standard or higher), then remove `MIDVOX_LOW_MEMORY`. Local
-Cobalt, full compression, 1080p YouTube, and the bump worker come back
+Cobalt, full compression, 1080p YouTube, and the desktop client come back
 automatically.

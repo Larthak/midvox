@@ -155,6 +155,10 @@ class MediaQualityTests(unittest.TestCase):
     def test_server_limit_and_configured_cap(self):
         self.assertEqual(upload_budget(9500000, 8000000), 7840000)
         self.assertEqual(upload_budget(9500000, 50000000), 9500000)
+        # With no explicit ceiling, a boosted server's own limit wins so 720p
+        # media is not clamped to the 9.5 MB default.
+        self.assertEqual(upload_budget(None, 50000000), 49000000)
+        self.assertEqual(upload_budget(None, None), 9500000)
 
     def test_source_cap_allows_blindly_oversized_renditions(self):
         from media_quality import source_cap

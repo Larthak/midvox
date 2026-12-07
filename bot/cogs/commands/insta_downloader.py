@@ -26,7 +26,9 @@ from media_cookies import (
     youtube_cookie_file,
 )
 from media_quality import (
+    DEFAULT_UPLOAD_LIMIT_BYTES,
     compress_to_budget,
+    container_memory_mb,
     download_fitting_video,
     download_youtube_video,
     is_valid_video,
@@ -41,9 +43,11 @@ CONFIG_DEFAULTS = {
     "delete_original": True,
 }
 
-# Discord's upload limit varies by plan/server. Keep a safety margin below the
-# common 10 MB limit unless the deployment explicitly raises it.
-UPLOAD_LIMIT_BYTES = int(os.getenv("DISCORD_UPLOAD_LIMIT", "9500000"))
+# Discord's upload limit varies by plan/server. Leave this unset to use each
+# guild's actual filesize limit; set DISCORD_UPLOAD_LIMIT only to impose a
+# lower hard ceiling on every server.
+_UPLOAD_LIMIT_ENV = (os.getenv("DISCORD_UPLOAD_LIMIT") or "").strip()
+UPLOAD_LIMIT_BYTES = int(_UPLOAD_LIMIT_ENV) if _UPLOAD_LIMIT_ENV else None
 
 
 def _env_seconds(name, default):
@@ -398,7 +402,7 @@ class InstaDownloader(commands.Cog):
         except Exception as e:
             print(f"[InstaDL] cleanup error: {e}")
 
-    def _cobalt_download(self, url, upload_limit=UPLOAD_LIMIT_BYTES, source="youtube"):
+    def _cobalt_download(self, url, upload_limit=None, source="youtube"):
         """Download through the bundled Cobalt instance.
 
         Cobalt extracts and proxies the media, so the bot never has to follow
@@ -406,6 +410,7 @@ class InstaDownloader(commands.Cog):
         """
         if _env_flag("COBALT_DISABLED"):
             return None
+        upload_limit = upload_limit or DEFAULT_UPLOAD_LIMIT_BYTES
         base_url = os.getenv(
             "COBALT_API_URL", "http://127.0.0.1:9000"
         ).strip().rstrip("/")
@@ -522,17 +527,17 @@ class InstaDownloader(commands.Cog):
             if low_memory:
                 # On a 512 MB instance a 1080p merge plus an ffmpeg re-encode
                 # can exhaust the container. Stay at or below the configured
-                # height and never compress. A 480p Short can still exceed
-                # Discord's upload budget, so add 360p and 240p attempts
-                # instead of failing the whole link.
+                # height and never compress. Prefer 720p when the guild's
+                # upload budget allows it, then step down so an oversized
+                # rendition never fails the whole link.
                 try:
                     requested_height = int(
-                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "480")
+                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "720")
                     )
                 except (TypeError, ValueError):
-                    requested_height = 480
+                    requested_height = 720
                 heights = [requested_height]
-                for fallback in (360, 240):
+                for fallback in (480, 360, 240):
                     if fallback < requested_height:
                         heights.append(fallback)
                 max_size = upload_limit
@@ -813,6 +818,10 @@ class InstaDownloader(commands.Cog):
         upload_limit = upload_budget(
             UPLOAD_LIMIT_BYTES, getattr(message.guild, "filesize_limit", None),
         )
+        print(
+            f"[InstaDL] {source} upload budget {upload_limit / 1_000_000:.1f} MB "
+            f"(guild limit {getattr(message.guild, 'filesize_limit', None) or 'unknown'})"
+        )
         shortcode = url.rstrip("/").rsplit("/", 1)[-1] if source == "instagram" else ""
         instagram_cookies = instagram_cookie_header() if source == "instagram" else ""
 
@@ -936,7 +945,8 @@ class InstaDownloader(commands.Cog):
             print(
                 f"[InstaDL] all download routes failed for {url} "
                 f"(yt-dlp: {ytdlp_error or 'no error'}, "
-                f"cobalt: {self._last_cobalt_error or 'not tried'})"
+                f"cobalt: {self._last_cobalt_error or 'not tried'}, "
+                f"container: {container_memory_mb() or 0:.0f} MB)"
             )
             await self._send_download_failure(message, source, ytdlp_error)
             return

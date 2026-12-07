@@ -8,8 +8,21 @@ import json
 import math
 
 
+DEFAULT_UPLOAD_LIMIT_BYTES = 9_500_000
+
+
 def upload_budget(configured, guild_limit=None):
-    return min(configured, int(guild_limit * 0.98)) if guild_limit else configured
+    """Resolve the upload budget for one guild.
+
+    ``configured`` is an optional hard ceiling (from ``DISCORD_UPLOAD_LIMIT``).
+    When the guild reports its own filesize limit, use that (minus a small
+    safety margin) so a boosted server can receive 720p media instead of being
+    clamped to the 9.5 MB default. An explicit ceiling still wins when set.
+    """
+    if guild_limit and guild_limit > 0:
+        budget = int(guild_limit * 0.98)
+        return min(configured, budget) if configured else budget
+    return configured or DEFAULT_UPLOAD_LIMIT_BYTES
 
 
 def compression_disabled():
@@ -69,6 +82,25 @@ def memory_usage_mb():
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024)
     except (ImportError, OSError):
         return None
+
+
+def container_memory_mb():
+    """Whole-container memory in MiB, falling back to this process.
+
+    Render enforces the limit on the container, not on the Python process, so
+    the dashboard and bump worker count too. Reading the cgroup avoids starting
+    an encode that would push the container over 512 MB and get it killed.
+    """
+    for path in (
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as usage:
+                return int(usage.read().strip()) / (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+    return memory_usage_mb()
 
 
 def source_cap(limit):
@@ -266,6 +298,23 @@ def compress_to_budget(path, limit):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return None
     heights, threads, timeout = compression_settings()
+    try:
+        max_container_mb = float(
+            os.getenv("MEDIA_COMPRESSION_MAX_CONTAINER_MB", "0") or 0
+        )
+    except (TypeError, ValueError):
+        max_container_mb = 0.0
+    usage = container_memory_mb()
+    if (
+        max_container_mb > 0
+        and usage is not None
+        and usage >= max_container_mb
+    ):
+        print(
+            f"[InstaDL] skipping compression: container at {usage:.0f} MB "
+            f"(limit {max_container_mb:.0f} MB) to avoid an out-of-memory kill"
+        )
+        return None
     before = memory_usage_mb()
     try:
         probe = subprocess.run([
