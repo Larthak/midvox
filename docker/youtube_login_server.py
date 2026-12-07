@@ -47,9 +47,26 @@ try:
 except ValueError:
     BROWSER_START_TIMEOUT = float(DEFAULT_START_TIMEOUT)
 
+DEFAULT_COMMAND_TIMEOUT = "30" if LOW_MEMORY else "15"
+try:
+    COMMAND_TIMEOUT = max(
+        5.0,
+        float(os.getenv("LOGIN_COMMAND_TIMEOUT", DEFAULT_COMMAND_TIMEOUT)),
+    )
+except ValueError:
+    COMMAND_TIMEOUT = float(DEFAULT_COMMAND_TIMEOUT)
+
 
 class BrowserUnavailable(ValueError):
     """The browser must be reopened, rather than retrying a stale screenshot."""
+
+
+class BrowserBusy(ValueError):
+    """The browser is alive but a command did not finish in time."""
+
+
+class BrowserCommandError(ValueError):
+    """Chromium rejected one command; the browser can keep running."""
 
 
 def _login_browser_processes():
@@ -278,7 +295,7 @@ class LoginBrowser:
         ident = self.sequence
         await self.socket.send_json({"id": ident, "method": method, "params": params or {}})
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(COMMAND_TIMEOUT):
                 async for message in self.socket:
                     data = json.loads(message.data)
                     if self.kind == "discord":
@@ -289,10 +306,14 @@ class LoginBrowser:
                         if "error" in data:
                             # Log only protocol metadata, never page content or credentials.
                             print(f"[{self.kind}-login] {method} failed (code {data['error'].get('code')})", flush=True)
-                            raise BrowserUnavailable("Browser stopped responding. Reopen it; your saved session is safe.")
+                            raise BrowserCommandError(
+                                "The page is still busy. Try that action again in a moment."
+                            )
                         return data.get("result", {})
         except TimeoutError as exc:
-            raise BrowserUnavailable("Browser stopped responding. Reopen it; your saved session is safe.") from exc
+            raise BrowserBusy(
+                "The browser is still loading the page. Wait a moment and it will continue."
+            ) from exc
         raise BrowserUnavailable("Browser connection closed. Reopen the login browser.")
 
     def capture_account_header(self, event):
@@ -407,12 +428,14 @@ class LoginBrowser:
                 return await self.command("Page.captureScreenshot", {
                     "format": "jpeg", "quality": 75, "fromSurface": False,
                 })
-            except BrowserUnavailable:
+            except (BrowserUnavailable, BrowserBusy):
+                # Slow page: let the dashboard retry instead of killing the
+                # browser mid-login.
                 raise
-            except (ValueError, TimeoutError):
+            except (BrowserCommandError, TimeoutError):
                 if attempt == 2:
                     raise
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(1.0)
 
     @staticmethod
     def display_lock_owner(number):
@@ -641,7 +664,8 @@ class LoginBrowser:
                         # Account management needs no video streams or feed thumbnails.
                         # Keep Google sign-in scripts, images and verification intact.
                         await self.command("Network.setBlockedURLs", {"urls": [
-                            "*://*.googlevideo.com/*", "*://i.ytimg.com/*",
+                            "*://*.googlevideo.com/*", "*://*.ytimg.com/*",
+                            "*://*.ggpht.com/*",
                         ]})
                     if self.kind in ("youtube", "instagram"):
                         try:

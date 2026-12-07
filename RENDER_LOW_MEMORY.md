@@ -30,9 +30,10 @@ Low-memory mode:
   would exceed the server's upload limit,
 - runs the owner login browser headless with single-process Chromium (no Xvfb)
   and a 150 s startup budget, because headful Chromium cannot fit next to the
-  bot in 512 MB. If it still cannot start, use **Paste cookies** on the same
-  page. Force the old browser with `LOGIN_HEADLESS=0`; tune the wait with
-  `LOGIN_BROWSER_START_TIMEOUT`.
+  bot in 512 MB. Slow page actions wait up to 30 s (`LOGIN_COMMAND_TIMEOUT`)
+  instead of closing the browser. If it still cannot start, use **Paste cookies**
+  on the same page. Force the old browser with `LOGIN_HEADLESS=0`; tune the wait
+  with `LOGIN_BROWSER_START_TIMEOUT`.
 
 ## Quality and upload limits
 

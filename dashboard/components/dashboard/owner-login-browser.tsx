@@ -95,7 +95,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
 
   useEffect(() => {
     if (!running || busy) return;
-    const timer = setInterval(() => { refresh().catch(() => setMessage("Browser connection interrupted.")); }, 2500);
+    const timer = setInterval(() => { refresh().catch(() => setMessage("Browser connection interrupted.")); }, 5000);
     return () => clearInterval(timer);
   }, [running, busy]);
 
