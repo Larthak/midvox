@@ -187,6 +187,38 @@ class AuditTrail(commands.Cog):
             return None
         return entry.user
 
+    async def _message_delete_actor(self, guild, channel_id, author_id, action=None):
+        """Who deleted the message: the moderator, a bot, or Discord AutoMod.
+
+        A message deleted by its own author never appears in the audit log, so
+        ``None`` means self-delete or AutoMod rather than "the bot did it".
+        """
+        if guild is None or guild.me is None:
+            return None
+        if not guild.me.guild_permissions.view_audit_log:
+            return None
+        action = action or discord.AuditLogAction.message_delete
+
+        async def find():
+            async for entry in guild.audit_logs(limit=12, action=action):
+                extra = getattr(entry, "extra", None)
+                channel = getattr(extra, "channel", None) if extra is not None else None
+                if channel is not None and getattr(channel, "id", None) != channel_id:
+                    continue
+                target = getattr(entry, "target", None)
+                if author_id is not None and getattr(target, "id", None) != author_id:
+                    continue
+                return entry
+            return None
+
+        try:
+            entry = await asyncio.wait_for(find(), timeout=2.0)
+        except (asyncio.TimeoutError, discord.HTTPException, discord.Forbidden):
+            return None
+        except Exception:
+            return None
+        return getattr(entry, "user", None) if entry is not None else None
+
     # -- messages ----------------------------------------------------------
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
@@ -202,6 +234,25 @@ class AuditTrail(commands.Cog):
         if message is not None:
             fields.insert(0, ("Author", _user(message.author), False))
             fields.append(("Content", f"```{_clip(message.content, 900)}```", False))
+            if _wants(guild.id):
+                actor = await self._message_delete_actor(
+                    guild, payload.channel_id, message.author.id
+                )
+            else:
+                actor = None
+            if guild.me is not None and guild.me.guild_permissions.view_audit_log:
+                fields.append((
+                    "Deleted by",
+                    _user(actor) if actor is not None else
+                    "Not in the audit log (author self-delete or Discord AutoMod)",
+                    False,
+                ))
+            else:
+                fields.append((
+                    "Deleted by",
+                    "Unknown — give MidVox the View Audit Log permission",
+                    False,
+                ))
             if message.attachments:
                 names = "\n".join(
                     f"• {att.filename}" for att in message.attachments[:5]
@@ -228,15 +279,29 @@ class AuditTrail(commands.Cog):
         preview = []
         for message in list(payload.cached_messages)[:10]:
             preview.append(f"• {message.author}: {_clip(message.content, 120)}")
+        actor = None
+        if _wants(guild.id):
+            actor = await self._message_delete_actor(
+                guild, payload.channel_id, None,
+                action=discord.AuditLogAction.message_bulk_delete,
+            )
+        fields = [
+            ("Channel", getattr(channel, "mention", None) or f"`{payload.channel_id}`", True),
+            ("Deleted", f"`{len(ids)}` messages", True),
+        ]
+        if guild.me is not None and guild.me.guild_permissions.view_audit_log:
+            fields.append((
+                "Deleted by",
+                _user(actor) if actor is not None else
+                "Not in the audit log (Discord AutoMod or pruning)",
+                False,
+            ))
+        fields.append(("Preview", "\n".join(preview) or "*(not cached)*", False))
         self._log(
             guild,
             f"Bulk Message Delete ({len(ids)})",
             RED,
-            [
-                ("Channel", getattr(channel, "mention", None) or f"`{payload.channel_id}`", True),
-                ("Deleted", f"`{len(ids)}` messages", True),
-                ("Preview", "\n".join(preview) or "*(not cached)*", False),
-            ],
+            fields,
         )
 
     @commands.Cog.listener()

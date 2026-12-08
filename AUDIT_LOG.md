@@ -19,8 +19,9 @@ AUDIT_LOG_ENABLED=1
 ```
 
 The bot needs **View Channel**, **Send Messages**, and **Embed Links** in that
-channel. **View Audit Log** is optional but lets it name the moderator for bans
-and kicks.
+channel. **View Audit Log** is optional but lets it name the moderator for bans,
+kicks, and message deletions. Without it, delete entries say the actor is
+unknown instead of guessing.
 
 ## What is logged
 
@@ -35,7 +36,10 @@ and kicks.
 - Command usage (prefix and slash), with the invoking message or channel
 
 Every embed includes the guild name and ID, and a timestamp. Deletes include the
-author, channel, message ID, content, attachments, and a jump link.
+author, channel, message ID, content, attachments, a jump link, and — when the
+bot has View Audit Log — the **account that deleted it**. A blank actor means the
+author deleted their own message or Discord AutoMod removed it, not that MidVox
+did.
 
 ## Rate limits
 
