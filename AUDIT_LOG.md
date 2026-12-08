@@ -14,6 +14,9 @@ AUDIT_LOG_CHANNEL_ID=1531581881928384532
 # optional; comma-separated guild IDs to report (default: every guild)
 AUDIT_LOG_GUILD_IDS=
 
+# optional; set to 1 to hide actions from other bots (default: shown by name)
+AUDIT_LOG_SKIP_OTHER_BOTS=0
+
 # optional; set to 0 to disable the audit trail
 AUDIT_LOG_ENABLED=1
 ```
@@ -37,9 +40,11 @@ unknown instead of guessing.
 
 Every embed includes the guild name and ID, and a timestamp. Deletes include the
 author, channel, message ID, content, attachments, a jump link, and — when the
-bot has View Audit Log — the **account that deleted it**. A blank actor means the
-author deleted their own message or Discord AutoMod removed it, not that MidVox
-did.
+bot has View Audit Log — the **account that deleted it**. People and bots are
+shown by **username** with their ID, so another bot like OwO appears as
+`OwO (408785106942164992)` even when a raw mention would not resolve. A blank
+actor means the author deleted their own message or Discord AutoMod removed it,
+not that MidVox did.
 
 ## Rate limits
 

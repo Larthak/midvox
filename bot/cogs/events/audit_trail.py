@@ -54,6 +54,13 @@ def _guild_filter():
     return ids
 
 
+def _skip_other_bots():
+    """Hide actions from other bots (default: show them, with their names)."""
+    return (os.getenv("AUDIT_LOG_SKIP_OTHER_BOTS", "") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def _clip(value, limit=MAX_FIELD):
     text = str(value or "")
     if len(text) > limit:
@@ -64,8 +71,16 @@ def _clip(value, limit=MAX_FIELD):
 def _user(user):
     if user is None:
         return "Unknown"
-    name = getattr(user, "mention", None) or getattr(user, "name", None) or "Unknown"
-    return f"{name} (`{getattr(user, 'id', '?')}`)"
+    ident = getattr(user, "id", "?")
+    display = (
+        getattr(user, "global_name", None)
+        or getattr(user, "name", None)
+        or getattr(user, "display_name", None)
+    )
+    if display:
+        return f"{display} (`{ident}`)"
+    mention = getattr(user, "mention", None)
+    return f"{mention} (`{ident}`)" if mention else f"`{ident}`"
 
 
 class AuditTrail(commands.Cog):
@@ -94,6 +109,26 @@ class AuditTrail(commands.Cog):
         if not _enabled():
             return False
         return not self._guilds or guild_id in self._guilds
+
+    def _is_other_bot_activity(self, guild, actor, author):
+        """True when another bot is the deleter or the message author.
+
+        Other bots' self-deletes (OwO, YAGPDB, etc.) are shown by default with
+        their names. Set AUDIT_LOG_SKIP_OTHER_BOTS=1 to hide that noise.
+        """
+        if not _skip_other_bots():
+            return False
+        if guild is None or guild.me is None:
+            return False
+        if not guild.me.guild_permissions.view_audit_log:
+            # Without the audit log the deleter is unknown, so do not guess.
+            return False
+        me_id = getattr(getattr(self.bot, "user", None), "id", None)
+        if actor is not None and getattr(actor, "bot", False):
+            return getattr(actor, "id", None) != me_id
+        if actor is None and author is not None and getattr(author, "bot", False):
+            return getattr(author, "id", None) != me_id
+        return False
 
     def _log(self, guild, title, color, fields, *, footer=None):
         if guild is None or not self._wants(guild.id):
@@ -227,6 +262,15 @@ class AuditTrail(commands.Cog):
             return
         channel = self.bot.get_channel(payload.channel_id)
         message = payload.cached_message
+        author = message.author if message is not None else None
+        actor = None
+        if _wants(guild.id):
+            actor = await self._message_delete_actor(
+                guild, payload.channel_id,
+                getattr(author, "id", None) if author is not None else None,
+            )
+        if self._is_other_bot_activity(guild, actor, author):
+            return
         fields = [
             ("Channel", getattr(channel, "mention", None) or f"`{payload.channel_id}`", True),
             ("Message ID", f"`{payload.message_id}`", True),
@@ -234,12 +278,6 @@ class AuditTrail(commands.Cog):
         if message is not None:
             fields.insert(0, ("Author", _user(message.author), False))
             fields.append(("Content", f"```{_clip(message.content, 900)}```", False))
-            if _wants(guild.id):
-                actor = await self._message_delete_actor(
-                    guild, payload.channel_id, message.author.id
-                )
-            else:
-                actor = None
             if guild.me is not None and guild.me.guild_permissions.view_audit_log:
                 fields.append((
                     "Deleted by",
@@ -285,6 +323,8 @@ class AuditTrail(commands.Cog):
                 guild, payload.channel_id, None,
                 action=discord.AuditLogAction.message_bulk_delete,
             )
+        if self._is_other_bot_activity(guild, actor, None):
+            return
         fields = [
             ("Channel", getattr(channel, "mention", None) or f"`{payload.channel_id}`", True),
             ("Deleted", f"`{len(ids)}` messages", True),
