@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -88,6 +90,42 @@ def _int_env(name, default, low, high):
 VIEWPORT_WIDTH = _int_env("LOGIN_VIEWPORT_WIDTH", 960, 640, 1600)
 VIEWPORT_HEIGHT = _int_env("LOGIN_VIEWPORT_HEIGHT", 720, 480, 1200)
 SCREENSHOT_QUALITY = _int_env("LOGIN_SCREENSHOT_QUALITY", 60, 30, 90)
+
+
+def free_local_port():
+    """Reserve an ephemeral loopback port for Chrome's DevTools endpoint."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+_CHROME_UA = None
+
+
+def chrome_user_agent():
+    """Match the installed Chrome version; headless UA can trip Google."""
+    global _CHROME_UA
+    if _CHROME_UA is None:
+        version = ""
+        try:
+            result = subprocess.run(
+                [CHROME_BIN, "--version"], capture_output=True, text=True,
+                timeout=10,
+            )
+            parts = (result.stdout or "").strip().split()
+            if parts and parts[-1].count(".") >= 2:
+                version = parts[-1]
+        except Exception:
+            version = ""
+        _CHROME_UA = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{version or '141.0.0.0'} "
+            "Safari/537.36"
+        )
+    return _CHROME_UA
 
 
 class BrowserUnavailable(ValueError):
@@ -323,6 +361,7 @@ class LoginBrowser:
         # A fixed profile keeps the Google session if Chrome dies mid-login, so
         # reopening the browser resumes the same login instead of starting over.
         self.profile_dir = Path(tempfile.gettempdir()) / f"midvox-{kind}-login-profile"
+        self.headless = HEADLESS_LOGIN
         self.log_handles = []
         self.socket = None
         self.sequence = 0
@@ -678,7 +717,7 @@ class LoginBrowser:
             if excerpt:
                 print(f"[{self.kind}-login] {label}: {excerpt}", flush=True)
                 excerpts.append(f"{label}: {excerpt}")
-        mode = "headless" if HEADLESS_LOGIN else "headful"
+        mode = "headless" if self.headless else "headful"
         detail = (
             f"The login browser could not start "
             f"({mode} {Path(CHROME_BIN).name}: {reason})."
@@ -756,15 +795,56 @@ class LoginBrowser:
         )
 
     async def start(self):
+        """Launch the browser, falling back to headless when headful hangs.
+
+        Headful under Xvfb is the mode Google accepts, but on a small instance
+        it can start Chrome and still never answer DevTools. Headless=new is
+        smaller and starts reliably, so keep it as a second attempt instead of
+        failing the whole login.
+        """
+        attempts = [self.headless]
+        if not self.headless:
+            attempts.append(True)
+        last_error = None
+        for headless in attempts:
+            self.headless = headless
+            timeout = BROWSER_START_TIMEOUT
+            if len(attempts) > 1:
+                timeout = max(30.0, BROWSER_START_TIMEOUT * 0.45)
+            try:
+                await self._start_once(timeout)
+                return
+            except ValueError as exc:
+                last_error = exc
+                mode = "headless" if headless else "headful"
+                print(f"[{self.kind}-login] {mode} attempt failed: {exc}", flush=True)
+                await self.stop()
+        self.headless = HEADLESS_LOGIN
+        raise last_error or ValueError("The login browser could not start.")
+
+    async def _start_once(self, timeout=None):
+        timeout = timeout or BROWSER_START_TIMEOUT
         await self.stop()
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.profile_dir.chmod(0o700)
-        if not HEADLESS_LOGIN:
+        # A crash or killed attempt can leave singleton links and a port file
+        # behind; Chrome then tries to talk to a browser that no longer exists.
+        for name in ("DevToolsActivePort", "SingletonLock", "SingletonSocket",
+                     "SingletonCookie"):
+            try:
+                (self.profile_dir / name).unlink()
+            except OSError:
+                pass
+        # Let Python pick the port instead of reading DevToolsActivePort, so a
+        # stale or missing file cannot hide a browser that is already listening.
+        self.debug_port = free_local_port()
+        if not self.headless:
             await self.start_display()
         args = [CHROME_BIN, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--mute-audio", "--remote-allow-origins=*",
-                "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
+                "--remote-debugging-address=127.0.0.1",
+                f"--remote-debugging-port={self.debug_port}",
                 f"--user-data-dir={self.profile_dir}",
                 f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}",
                 "--disable-background-timer-throttling",
@@ -776,7 +856,7 @@ class LoginBrowser:
                 "--disable-extensions", "--disable-background-networking",
                 "--disable-component-update", "--disable-default-apps",
                 "--disable-breakpad", "--disable-crash-reporter"]
-        if HEADLESS_LOGIN:
+        if self.headless:
             # No Xvfb needed. Separate small renderer instead of the old
             # --single-process/--no-zygote pair, which crashed modern Chrome
             # with SIGTRAP before the DevTools endpoint came up.
@@ -785,6 +865,7 @@ class LoginBrowser:
                 "--renderer-process-limit=1",
                 "--js-flags=--max-old-space-size=128",
                 "--lang=en-US",
+                f"--user-agent={chrome_user_agent()}",
                 "--disable-features=Translate,BackForwardCache,"
                 "CalculateNativeWinOcclusion,site-per-process,IsolateOrigins,"
                 "OptimizationHints,MediaRouter",
@@ -811,10 +892,10 @@ class LoginBrowser:
         env = dict(os.environ)
         if self.display_name:
             env["DISPLAY"] = self.display_name
-        mode = "headless" if HEADLESS_LOGIN else "headful"
+        mode = "headless" if self.headless else "headful"
         print(
             f"[{self.kind}-login] launching {mode} {Path(CHROME_BIN).name} "
-            f"(start timeout {BROWSER_START_TIMEOUT:.0f}s)",
+            f"(DevTools port {self.debug_port}, start timeout {timeout:.0f}s)",
             flush=True,
         )
         try:
@@ -833,12 +914,19 @@ class LoginBrowser:
         # Chromium can be slow on a shared vCPU. Bound the whole sequence so a
         # wedged browser cannot hold the dashboard request open indefinitely,
         # while still allowing more than the old fixed 20-second window.
-        deadline = time.monotonic() + BROWSER_START_TIMEOUT
+        deadline = time.monotonic() + timeout
         reason = "the DevTools endpoint did not answer"
+        last_error = None
+        base = f"http://127.0.0.1:{self.debug_port}" if self.debug_port else None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                reason = f"the DevTools endpoint did not answer within {BROWSER_START_TIMEOUT:.0f}s"
+                reason = (
+                    "the DevTools endpoint did not answer within "
+                    f"{timeout:.0f}s on port {self.debug_port}"
+                )
+                if last_error:
+                    reason += f" (last error: {last_error})"
                 break
             if self.display and self.display.returncode is not None:
                 reason = f"Xvfb {self.exit_description(self.display)}"
@@ -846,18 +934,29 @@ class LoginBrowser:
             if self.process.returncode is not None:
                 reason = f"Chromium {self.exit_description(self.process)}"
                 break
-            if self.debug_port is None:
+            if not base:
                 self.debug_port = self.read_debug_port()
-                if self.debug_port is None:
+                base = f"http://127.0.0.1:{self.debug_port}" if self.debug_port else None
+                if not base:
                     await asyncio.sleep(0.25)
                     continue
             try:
                 async with asyncio.timeout(remaining):
-                    async with self.session.get(
-                        f"http://127.0.0.1:{self.debug_port}/json/list"
-                    ) as response:
+                    async with self.session.get(f"{base}/json/list") as response:
                         pages = await response.json()
-                    page = next(p for p in pages if p.get("type") == "page")
+                    page = next(
+                        (p for p in pages if p.get("type") == "page"), None
+                    )
+                    if page is None:
+                        # Headful Chrome can expose the endpoint before it has
+                        # created a window, so ask it for a blank tab.
+                        async with self.session.put(
+                            f"{base}/json/new?about:blank"
+                        ) as created:
+                            if created.status < 400:
+                                page = await created.json()
+                    if page is None:
+                        raise RuntimeError("DevTools returned no page target")
                     self.socket = await self.session.ws_connect(page["webSocketDebuggerUrl"])
                     await self.command("Network.enable")
                     await self.command("Emulation.setDeviceMetricsOverride", {
@@ -894,6 +993,7 @@ class LoginBrowser:
                         self.watcher = asyncio.create_task(self.autosave_watcher())
                     return
             except Exception as exc:
+                last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
                 reason = f"{type(exc).__name__} while attaching to Chromium"
                 if self.socket is not None:
                     try:
