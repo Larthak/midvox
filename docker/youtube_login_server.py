@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.parse
 from pathlib import Path
 
 try:
@@ -126,6 +127,36 @@ def chrome_user_agent():
             "Safari/537.36"
         )
     return _CHROME_UA
+
+
+_VOLATILE_COOKIES = {
+    "__Secure-1PSIDTS", "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+}
+
+
+def stable_cookie_pairs(header):
+    """Cookie pairs without short-lived values that rotate on every page load."""
+    pairs = []
+    for part in (header or "").split(";"):
+        name, separator, value = part.strip().partition("=")
+        if separator and name and name not in _VOLATILE_COOKIES:
+            pairs.append((name, value))
+    return tuple(sorted(pairs))
+
+
+def saved_page_html(label):
+    """A tiny local page shown after the session is captured."""
+    html = (
+        "<!doctype html><meta charset=utf-8>"
+        "<body style='margin:0;display:flex;align-items:center;justify-content:center;"
+        "height:100vh;font-family:system-ui,sans-serif;background:#0f1115;color:#e8f0d0'>"
+        "<div style='text-align:center'>"
+        f"<h1 style='font-size:22px;margin:0 0 8px'>{label} session saved</h1>"
+        "<p style='margin:0;color:#9aa39a'>Close this browser, then redeploy the full bot.</p>"
+        "</div></body>"
+    )
+    return "data:text/html;charset=utf-8," + urllib.parse.quote(html)
 
 
 class BrowserUnavailable(ValueError):
@@ -340,6 +371,20 @@ def normalize_cookie_header(raw, kind):
     return text
 
 
+def normalize_discord_token(value):
+    """Accept a raw Discord user token from the dashboard paste form."""
+    token = " ".join(str(value or "").split()).strip().strip("\"'")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        raise ValueError("Paste your Discord user token first.")
+    # Real tokens are three base64url parts separated by dots; MFA tokens add
+    # one more leading part. Reject obvious cookie headers early.
+    if ";" in token or token.count(".") < 2 or len(token) < 30:
+        raise ValueError("That does not look like a Discord user token.")
+    return token
+
+
 class LoginBrowser:
     def __init__(self, kind="youtube"):
         self.kind = kind
@@ -361,10 +406,13 @@ class LoginBrowser:
         # A fixed profile keeps the Google session if Chrome dies mid-login, so
         # reopening the browser resumes the same login instead of starting over.
         self.profile_dir = Path(tempfile.gettempdir()) / f"midvox-{kind}-login-profile"
-        self.headless = HEADLESS_LOGIN
+        # Discord's app is heavy and does not reject headless the way Google
+        # does, so always start it headless on the small Render instance.
+        self.headless = True if kind == "discord" else HEADLESS_LOGIN
         self.log_handles = []
         self.socket = None
         self.sequence = 0
+        self.page_url = None
         self.account_token = None
         self.discord_requests = set()
         self.discord_headers = {}
@@ -388,6 +436,10 @@ class LoginBrowser:
                     data = json.loads(message.data)
                     if self.kind == "discord":
                         self.capture_account_header(data)
+                    if data.get("method") == "Page.frameNavigated":
+                        frame = (data.get("params") or {}).get("frame") or {}
+                        if not frame.get("parentId") and frame.get("url"):
+                            self.page_url = str(frame["url"])[:400]
                     if data.get("method") == "Inspector.targetCrashed":
                         raise BrowserUnavailable("The browser ran out of resources. Reopen it; your saved session is safe.")
                     if data.get("id") == ident:
@@ -486,6 +538,7 @@ class LoginBrowser:
             "message": message,
             "running": bool(self.socket and not self.socket.closed),
             "saved": self.auto_saved,
+            "page": self.page_url,
             "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
         }
 
@@ -518,6 +571,7 @@ class LoginBrowser:
         self.process = self.display = self.session = self.socket = None
         self.display_name = None
         self.debug_port = None
+        self.page_url = None
         self.account_token = None
         self.discord_requests.clear()
         self.discord_headers.clear()
@@ -538,6 +592,9 @@ class LoginBrowser:
         cannot lose the login. Runs inside the request lock, so it never races a
         screenshot or an input command on the same DevTools socket.
         """
+        if self.kind == "discord":
+            await self.maybe_autosave_discord()
+            return
         if self.kind not in ("youtube", "instagram") or self.auto_saved:
             return
         now = time.monotonic()
@@ -554,6 +611,16 @@ class LoginBrowser:
                 else youtube_cookie_header
             )(cookies)
         except ValueError:
+            return
+        # A session restored from the store is already in the cookie jar at
+        # attach time. Treating it as a fresh sign-in would save a duplicate
+        # and navigate away from the page the owner just opened, leaving a
+        # blank frame. Only a changed session counts as a completed login.
+        stored = self.read_cookie_store().get(self.kind) or []
+        previous = stored[0] if isinstance(stored, list) and stored else ""
+        if stable_cookie_pairs(header) == stable_cookie_pairs(previous):
+            # Nothing new yet. Check less often so an idle page stays cheap.
+            self.last_cookie_check = now + 1.5
             return
         self.save_cookie_header(self.kind, header)
         backed_up = False
@@ -573,7 +640,9 @@ class LoginBrowser:
         )
         try:
             # Leave the heavy authenticated page before it exhausts memory.
-            await self.command("Page.navigate", {"url": "about:blank"})
+            # A local confirmation page makes the saved state obvious instead
+            # of leaving an empty white frame.
+            await self.command("Page.navigate", {"url": saved_page_html(label)})
         except Exception:
             pass
         try:
@@ -592,6 +661,135 @@ class LoginBrowser:
                     await self.maybe_autosave()
         except asyncio.CancelledError:
             raise
+        except Exception:
+            pass
+
+    @staticmethod
+    def read_discord_login_token():
+        """Return the token already saved on disk, if any."""
+        try:
+            account = json.loads(Path("/tmp/midvox-discord-login.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return account.get("token") if isinstance(account, dict) else None
+
+    async def read_discord_token(self):
+        """Read the token Discord stored locally or sent to its own API."""
+        if self.account_token:
+            return self.account_token
+        try:
+            stored = await self.command("DOMStorage.getDOMStorageItems", {
+                "storageId": {"securityOrigin": "https://discord.com", "isLocalStorage": True},
+            })
+        except Exception:
+            return None
+        entries = dict(stored.get("entries", []))
+        try:
+            token = json.loads(entries.get("token", "null"))
+        except (ValueError, TypeError):
+            token = None
+        if isinstance(token, str) and token:
+            return token
+        try:
+            tokens = json.loads(entries.get("tokens", "{}"))
+        except (ValueError, TypeError):
+            return None
+        if isinstance(tokens, dict) and len(tokens) == 1:
+            value = next(iter(tokens.values()))
+            if isinstance(value, str):
+                return value
+        return None
+
+    async def persist_discord_login(self, token):
+        """Validate and store a Discord user token; return (account, backed_up)."""
+        session = self.session
+        temporary = session is None
+        if temporary:
+            session = ClientSession(timeout=ClientTimeout(total=15, connect=5))
+        try:
+            async with session.get(
+                "https://discord.com/api/v10/users/@me",
+                headers={"Authorization": token, "User-Agent": "Mozilla/5.0"},
+            ) as response:
+                if response.status != 200:
+                    raise ValueError(
+                        "Discord could not validate this login. Complete verification and try again."
+                    )
+                account = await response.json()
+        finally:
+            if temporary:
+                await session.close()
+        if account.get("bot"):
+            raise ValueError("Sign in with the account you want to use for bumping.")
+        contents = json.dumps({
+            "token": token, "id": account["id"],
+            "username": account["username"], "login_method": "browser-v2",
+        })
+        path = Path("/tmp/midvox-discord-login.json")
+        pending = path.with_suffix(".pending")
+        pending.write_text(contents, encoding="utf-8")
+        pending.chmod(0o600)
+        pending.replace(path)
+        backed_up = False
+        try:
+            from youtube_session_store import transfer
+            backed_up = await asyncio.to_thread(transfer, kind="discord")
+        except Exception:
+            backed_up = False
+        if backed_up:
+            # The bump worker caches its login; restart it to pick this one up.
+            pid_file = Path("/tmp/midvox-bump-worker.pid")
+            if pid_file.exists():
+                try:
+                    pid = int(pid_file.read_text())
+                    if b"bump_sidecar.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                        os.kill(pid, signal.SIGTERM)
+                except (OSError, ValueError):
+                    pass
+        return account, bool(backed_up)
+
+    async def maybe_autosave_discord(self):
+        """Save the token as soon as Discord issues one, before the app loads."""
+        if self.auto_saved:
+            return
+        now = time.monotonic()
+        if now - self.last_cookie_check < 1.0:
+            return
+        self.last_cookie_check = now
+        try:
+            # Drain buffered DevTools events so an Authorization header sent
+            # during the login redirect is seen without another command.
+            await self.command("Network.getAllCookies")
+        except Exception:
+            return
+        token = self.account_token
+        if not token:
+            return
+        if token == self.read_discord_login_token():
+            # This is the session that was already saved. Stay on the page
+            # instead of blanking it the moment the browser opens.
+            self.auto_saved = True
+            return
+        try:
+            account, backed_up = await self.persist_discord_login(token)
+        except Exception as exc:
+            print(
+                f"[discord-login] automatic capture deferred: {str(exc)[:160]}",
+                flush=True,
+            )
+            self.last_cookie_check = now + 5.0
+            return
+        self.auto_saved = True
+        self.auto_saved_backed_up = backed_up
+        self.auto_saved_at = time.monotonic()
+        print(
+            f"[discord-login] Discord account {account.get('username')} "
+            f"({account.get('id')}) captured automatically "
+            f"(mongodb backup: {'ok' if backed_up else 'failed'})",
+            flush=True,
+        )
+        try:
+            await self.command("Page.navigate", {"url": saved_page_html("Discord")})
         except Exception:
             pass
 
@@ -803,6 +1001,7 @@ class LoginBrowser:
         failing the whole login.
         """
         attempts = [self.headless]
+        preferred = self.headless
         if not self.headless:
             attempts.append(True)
         last_error = None
@@ -819,7 +1018,7 @@ class LoginBrowser:
                 mode = "headless" if headless else "headful"
                 print(f"[{self.kind}-login] {mode} attempt failed: {exc}", flush=True)
                 await self.stop()
-        self.headless = HEADLESS_LOGIN
+        self.headless = preferred
         raise last_error or ValueError("The login browser could not start.")
 
     async def _start_once(self, timeout=None):
@@ -958,6 +1157,9 @@ class LoginBrowser:
                     if page is None:
                         raise RuntimeError("DevTools returned no page target")
                     self.socket = await self.session.ws_connect(page["webSocketDebuggerUrl"])
+                    # Page.enable delivers frameNavigated, which the dashboard
+                    # uses to show where the browser actually is.
+                    await self.command("Page.enable")
                     await self.command("Network.enable")
                     await self.command("Emulation.setDeviceMetricsOverride", {
                         "width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT,
@@ -978,6 +1180,13 @@ class LoginBrowser:
                             "*://*.googlevideo.com/*", "*://*.ytimg.com/*",
                             "*://*.ggpht.com/*",
                         ]})
+                    if self.kind == "discord":
+                        # Avatars, emoji and media are most of the login page's
+                        # memory use and are irrelevant while signing in.
+                        await self.command("Network.setBlockedURLs", {"urls": [
+                            "*://cdn.discordapp.com/*",
+                            "*://media.discordapp.net/*",
+                        ]})
                     if self.kind in ("youtube", "instagram"):
                         try:
                             contents = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
@@ -989,6 +1198,9 @@ class LoginBrowser:
                             cookies = instagram_browser_cookies(contents)
                         if cookies:
                             await self.command("Network.setCookies", {"cookies": cookies})
+                        await self.command("Page.navigate", {"url": self.url})
+                        self.watcher = asyncio.create_task(self.autosave_watcher())
+                    elif self.kind == "discord":
                         await self.command("Page.navigate", {"url": self.url})
                         self.watcher = asyncio.create_task(self.autosave_watcher())
                     return
@@ -1021,6 +1233,11 @@ class LoginBrowser:
                     if self.auto_saved:
                         headers["X-Midvox-Login-Saved"] = (
                             "1" if self.auto_saved_backed_up else "local"
+                        )
+                    if self.page_url:
+                        # Header values must be latin-1; percent-encode the URL.
+                        headers["X-Midvox-Page"] = urllib.parse.quote(
+                            self.page_url, safe=":/?&=#%.-_"
                         )
                     return web.Response(body=base64.b64decode(shot["data"]),
                                         content_type="image/jpeg", headers=headers)
@@ -1073,44 +1290,16 @@ class LoginBrowser:
                 elif action == "save" and self.kind == "discord":
                     # The owner signs in directly on Discord. Keep the resulting
                     # credential server-side; never return it to the dashboard.
-                    await self.command("Network.getAllCookies")  # Drain pending login events.
-                    token = self.account_token
-                    stored = {} if token else await self.command("DOMStorage.getDOMStorageItems", {
-                        "storageId": {"securityOrigin": "https://discord.com", "isLocalStorage": True},
-                    })
-                    entries = dict(stored.get("entries", []))
-                    token = token or json.loads(entries.get("token", "null"))
+                    token = await self.read_discord_token()
                     if not token:
-                        tokens = json.loads(entries.get("tokens", "{}"))
-                        if isinstance(tokens, dict) and len(tokens) == 1:
-                            token = next(iter(tokens.values()))
-                    if not isinstance(token, str) or not token:
                         raise ValueError("Finish logging in to Discord before saving the session.")
-                    async with self.session.get("https://discord.com/api/v10/users/@me",
-                        headers={"Authorization": token, "User-Agent": "Mozilla/5.0"}) as response:
-                        if response.status != 200:
-                            raise ValueError("Discord could not validate this login. Complete verification and try again.")
-                        account = await response.json()
-                    if account.get("bot"):
-                        raise ValueError("Sign in with the account you want to use for bumping.")
-                    contents = json.dumps({"token": token, "id": account["id"], "username": account["username"], "login_method": "browser-v2"})
-                    from youtube_session_store import transfer
-                    path = Path("/tmp/midvox-discord-login.json")
-                    pending = path.with_suffix(".pending")
-                    pending.write_text(contents, encoding="utf-8")
-                    pending.chmod(0o600)
-                    pending.replace(path)
-                    backed_up = await asyncio.to_thread(transfer, kind="discord")
+                    account, backed_up = await self.persist_discord_login(token)
                     if not backed_up:
-                        raise ValueError("Login saved locally, but encrypted backup is unavailable. Check MongoDB configuration.")
-                    pid_file = Path("/tmp/midvox-bump-worker.pid")
-                    if pid_file.exists():
-                        pid = int(pid_file.read_text())
-                        try:
-                            if b"bump_sidecar.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
-                                os.kill(pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
+                        raise ValueError(
+                            "Login saved in this container, but the encrypted "
+                            "MongoDB backup failed. Check MongoDB and press "
+                            "Save session again."
+                        )
                     await self.stop()
                     self.purge_profile()
                     return web.json_response({"message": f"Saved Discord account {account['username']} ({account['id']}) and encrypted it in MongoDB. Bump will use this login instead of USER_TOKEN within 60 seconds."})
@@ -1141,7 +1330,15 @@ class LoginBrowser:
                     return web.json_response({"message": f"{label} session saved and encrypted in MongoDB. It restores after redeploys or hosting changes when you keep the same database, NEXTAUTH_SECRET, and primary OWNER_IDS entry. {tail}"})
                 elif action == "paste":
                     if self.kind == "discord":
-                        raise ValueError("Discord sign-in needs the browser, not pasted cookies.")
+                        token = normalize_discord_token(data.get("cookies"))
+                        account, backed_up = await self.persist_discord_login(token)
+                        if not backed_up:
+                            raise ValueError(
+                                "Token saved in this container, but the encrypted "
+                                "MongoDB backup failed. Check MongoDB and paste again."
+                            )
+                        self.purge_profile()
+                        return web.json_response({"message": f"Saved Discord account {account['username']} ({account['id']}) and encrypted it in MongoDB. Bump will use this login instead of USER_TOKEN within 60 seconds."})
                     header = normalize_cookie_header(data.get("cookies"), self.kind)
                     self.save_cookie_header(self.kind, header)
                     try:

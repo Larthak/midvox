@@ -11,6 +11,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
   const [running, setRunning] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(`Open the login browser and sign in to ${label} yourself.`);
+  const [page, setPage] = useState("");
   const [text, setText] = useState("");
   const [cookies, setCookies] = useState("");
   const [image, setImage] = useState("");
@@ -57,6 +58,19 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
       } else if (saved === "local") {
         setMessage("Session captured, but the MongoDB backup failed. Keep the browser open and press Save session after checking the database.");
       }
+      const pageHeader = response.headers.get("X-Midvox-Page");
+      let shown = "";
+      if (pageHeader) {
+        try {
+          const decoded = decodeURIComponent(pageHeader);
+          shown = decoded.startsWith("data:")
+            ? "Session saved"
+            : decoded.replace(/^https?:\/\//, "").slice(0, 140);
+        } catch {
+          shown = "";
+        }
+      }
+      setPage(prev => (prev === shown ? prev : shown));
       const url = URL.createObjectURL(await response.blob());
       if (imageUrl.current) URL.revokeObjectURL(imageUrl.current);
       imageUrl.current = url;
@@ -91,6 +105,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
         } else if (action === "stop" || action === "save" || action === "paste") {
           setRunning(false);
           setImage("");
+          setPage("");
         } else {
           setRunning(true);
           await refresh();
@@ -165,18 +180,21 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
       <Button variant="outline" disabled={busy || !running} onClick={() => action("stop")}>Close browser</Button>
     </div>
     <p role="status" className="text-sm text-[var(--panel-muted)]">{busy ? "Working…" : message}</p>
-    {service !== "discord" && <form className="space-y-2 rounded-xl border border-[var(--panel-line)] p-4" onSubmit={event => {
+    {running && page && <p className="truncate text-xs text-[var(--panel-muted)]" title={page}>{page}</p>}
+    <form className="space-y-2 rounded-xl border border-[var(--panel-line)] p-4" onSubmit={event => {
       event.preventDefault();
       void action("paste", { cookies });
     }}>
       <div>
-        <h2 className="text-sm font-semibold text-[var(--panel-ink)]">Browser will not start? Paste cookies</h2>
-        <p className="mt-1 text-xs leading-5 text-[var(--panel-muted)]">Sign in at {label} in your own browser, then paste the request <code>Cookie</code> header (DevTools → Network → any request → Request Headers) or a Netscape <code>cookies.txt</code> export. This works on the small Render instance where the login browser runs out of memory.</p>
+        <h2 className="text-sm font-semibold text-[var(--panel-ink)]">{service === "discord" ? "Browser crashed? Paste your Discord token" : "Browser will not start? Paste cookies"}</h2>
+        <p className="mt-1 text-xs leading-5 text-[var(--panel-muted)]">{service === "discord"
+          ? "In your own browser, open Discord, then DevTools → Application → Local Storage → https://discord.com and copy the value of the token key (without the surrounding quotes). This is the lightest path on Render's free instance."
+          : `Sign in at ${label} in your own browser, then paste the request Cookie header (DevTools → Network → any request → Request Headers) or a Netscape cookies.txt export. This works on the small Render instance where the login browser runs out of memory.`}</p>
       </div>
-      <textarea value={cookies} onChange={event => setCookies(event.target.value)} rows={3} spellCheck={false} autoComplete="off" placeholder={service === "youtube" ? "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=..." : "sessionid=..."} className="w-full rounded-lg border border-[var(--panel-line)] bg-[var(--panel-paper)] p-2 font-mono text-xs text-[var(--panel-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[#B9CF7A]" />
+      <textarea value={cookies} onChange={event => setCookies(event.target.value)} rows={3} spellCheck={false} autoComplete="off" placeholder={service === "youtube" ? "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=..." : service === "discord" ? "MTAw...  (the token value only)" : "sessionid=..."} className="w-full rounded-lg border border-[var(--panel-line)] bg-[var(--panel-paper)] p-2 font-mono text-xs text-[var(--panel-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[#B9CF7A]" />
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="submit" disabled={busy || !cookies.trim()}>Save pasted cookies</Button>
-        <span className="text-xs text-[var(--panel-muted)]">Encrypted and backed up in MongoDB; yt-dlp reads them on the next download.</span>
+        <Button type="submit" disabled={busy || !cookies.trim()}>{service === "discord" ? "Save token" : "Save pasted cookies"}</Button>
+        <span className="text-xs text-[var(--panel-muted)]">{service === "discord" ? "Encrypted and backed up in MongoDB; bump uses it instead of USER_TOKEN." : "Encrypted and backed up in MongoDB; yt-dlp reads them on the next download."}</span>
       </div>
     </form>}
     {running && <>

@@ -27,6 +27,7 @@ async function browserProxy(req: NextRequest) {
       signal: AbortSignal.timeout(180000),
     });
     const saved = response.headers.get("x-midvox-login-saved");
+    const page = response.headers.get("x-midvox-page");
     return new Response(await response.arrayBuffer(), {
       status: response.status,
       headers: {
@@ -34,6 +35,7 @@ async function browserProxy(req: NextRequest) {
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
         ...(saved ? { "X-Midvox-Login-Saved": saved } : {}),
+        ...(page ? { "X-Midvox-Page": page } : {}),
       },
     });
   } catch (error) {
