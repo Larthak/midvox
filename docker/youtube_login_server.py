@@ -74,6 +74,22 @@ except ValueError:
     COMMAND_TIMEOUT = float(DEFAULT_COMMAND_TIMEOUT)
 
 
+def _int_env(name, default, low, high):
+    try:
+        value = int(os.getenv(name, ""))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+# Every screenshot is a full software repaint of the page on a 0.1 vCPU free
+# instance, so keep the viewport and JPEG small. The dashboard scales clicks
+# from screen pixels back to this viewport, so a smaller frame stays accurate.
+VIEWPORT_WIDTH = _int_env("LOGIN_VIEWPORT_WIDTH", 960, 640, 1600)
+VIEWPORT_HEIGHT = _int_env("LOGIN_VIEWPORT_HEIGHT", 720, 480, 1200)
+SCREENSHOT_QUALITY = _int_env("LOGIN_SCREENSHOT_QUALITY", 60, 30, 90)
+
+
 class BrowserUnavailable(ValueError):
     """The browser must be reopened, rather than retrying a stale screenshot."""
 
@@ -388,7 +404,11 @@ class LoginBrowser:
                 if saved else
                 "No Instagram session saved. Sign in and save to enable Reel downloads."
             )
-        return {"message": message, "running": bool(self.socket and not self.socket.closed)}
+        return {
+            "message": message,
+            "running": bool(self.socket and not self.socket.closed),
+            "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+        }
 
     async def stop(self):
         if self.session:
@@ -456,7 +476,8 @@ class LoginBrowser:
                 # Xvfb has no reliable GPU compositor surface. Capture the view
                 # directly so a loaded page does not fail with CDP -32000.
                 return await self.command("Page.captureScreenshot", {
-                    "format": "jpeg", "quality": 75, "fromSurface": False,
+                    "format": "jpeg", "quality": SCREENSHOT_QUALITY,
+                    "fromSurface": False, "optimizeForSpeed": True,
                 })
             except (BrowserUnavailable, BrowserBusy):
                 # Slow page: let the dashboard retry instead of killing the
@@ -623,7 +644,12 @@ class LoginBrowser:
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--mute-audio", "--remote-allow-origins=*",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                f"--user-data-dir={self.profile.name}", "--window-size=1100,800"]
+                f"--user-data-dir={self.profile.name}",
+                f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-hang-monitor"]
         if HEADLESS_LOGIN:
             # No Xvfb needed. Separate small renderer instead of the old
             # --single-process/--no-zygote pair, which crashed modern Chrome
@@ -705,7 +731,8 @@ class LoginBrowser:
                     self.socket = await self.session.ws_connect(page["webSocketDebuggerUrl"])
                     await self.command("Network.enable")
                     await self.command("Emulation.setDeviceMetricsOverride", {
-                        "width": 1100, "height": 800, "deviceScaleFactor": 1, "mobile": False,
+                        "width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT,
+                        "deviceScaleFactor": 1, "mobile": False,
                     })
                     # ChromeDriver marks pages as automated; plain CDP normally
                     # leaves this false, but make it explicit for Google.
@@ -769,8 +796,9 @@ class LoginBrowser:
                 elif action != "paste" and not self.socket:
                     raise BrowserUnavailable("Open the login browser first.")
                 elif action == "click":
-                    point = {"x": max(0, min(1099, float(data["x"]))),
-                             "y": max(0, min(799, float(data["y"]))), "button": "left", "clickCount": 1}
+                    point = {"x": max(0.0, min(VIEWPORT_WIDTH - 1.0, float(data["x"]))),
+                             "y": max(0.0, min(VIEWPORT_HEIGHT - 1.0, float(data["y"]))),
+                             "button": "left", "clickCount": 1}
                     await self.command("Input.dispatchMouseEvent", dict(point, type="mousePressed"))
                     await self.command("Input.dispatchMouseEvent", dict(point, type="mouseReleased"))
                 elif action == "text":
@@ -793,8 +821,11 @@ class LoginBrowser:
                         raise ValueError("Wrong login service")
                     await self.command("Page.navigate", {"url": self.url})
                 elif action == "scroll":
-                    await self.command("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 550,
-                                       "y": 400, "deltaX": 0, "deltaY": int(data.get("delta", 400))})
+                    await self.command("Input.dispatchMouseEvent", {
+                        "type": "mouseWheel",
+                        "x": VIEWPORT_WIDTH // 2, "y": VIEWPORT_HEIGHT // 2,
+                        "deltaX": 0, "deltaY": int(data.get("delta", 400)),
+                    })
                 elif action == "save" and self.kind == "discord":
                     # The owner signs in directly on Discord. Keep the resulting
                     # credential server-side; never return it to the dashboard.
