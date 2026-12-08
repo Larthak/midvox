@@ -44,6 +44,10 @@ def login_chrome_binary():
 
 CHROME_BIN = login_chrome_binary()
 
+# Run helper processes in their own session so stopping them also stops any
+# renderer children. Windows development ignores the POSIX-only flag.
+CHILD_SESSION_KWARGS = {} if os.name == "nt" else {"start_new_session": True}
+
 
 # A 512 MB container cannot run Chromium next to the bot and dashboard in
 # headful mode, so low-memory hosts default to headless. Login-only mode stops
@@ -194,9 +198,29 @@ def _login_browser_processes():
         executable = Path(fields[0]).name
         if executable == "Xvfb" and displays.intersection(fields):
             yield pid
-        elif executable == "chromium" and "-login-" in " ".join(fields) \
+        elif executable in ("chrome", "google-chrome", "google-chrome-stable",
+                            "chromium", "chromium-browser") \
                 and "/tmp/midvox-" in " ".join(fields):
             yield pid
+
+
+def terminate_process_tree(process):
+    """Stop a browser and the renderer processes it spawned."""
+    if not process:
+        return
+    if os.name != "nt":
+        # Every browser/display is started as a session leader, so its process
+        # group id equals its pid and still exists while children do.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            return
+        except (OSError, ProcessLookupError):
+            return
+    if process.returncode is None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
 
 
 def reap_orphan_browsers():
@@ -416,6 +440,10 @@ class LoginBrowser:
         self.account_token = None
         self.discord_requests = set()
         self.discord_headers = {}
+        # Auth responses contain the token directly, before the heavy client
+        # boots. Keep their request IDs and read the bodies from the watcher.
+        self.discord_auth_pending = set()
+        self.discord_auth_ready = set()
         self.last_used = time.monotonic()
         self.lock = asyncio.Lock()
         self.last_cookie_check = 0.0
@@ -440,6 +468,19 @@ class LoginBrowser:
                         frame = (data.get("params") or {}).get("frame") or {}
                         if not frame.get("parentId") and frame.get("url"):
                             self.page_url = str(frame["url"])[:400]
+                    if self.kind == "discord":
+                        method = data.get("method")
+                        params = data.get("params") or {}
+                        if method == "Network.responseReceived":
+                            response = params.get("response") or {}
+                            url = str(response.get("url", ""))
+                            if url.startswith("https://discord.com/api/") and "/auth/" in url:
+                                self.discord_auth_pending.add(params.get("requestId"))
+                        elif method == "Network.loadingFinished":
+                            request_id = params.get("requestId")
+                            if request_id in self.discord_auth_pending:
+                                self.discord_auth_pending.discard(request_id)
+                                self.discord_auth_ready.add(request_id)
                     if data.get("method") == "Inspector.targetCrashed":
                         raise BrowserUnavailable("The browser ran out of resources. Reopen it; your saved session is safe.")
                     if data.get("id") == ident:
@@ -554,10 +595,15 @@ class LoginBrowser:
             await self.session.close()
         for process in (self.process, self.display):
             if process and process.returncode is None:
-                process.terminate()
+                terminate_process_tree(process)
                 try:
                     await asyncio.wait_for(process.wait(), 5)
                 except TimeoutError:
+                    if os.name != "nt":
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
                     process.kill()
                     await process.wait()
         # The profile intentionally survives a crash: reopening resumes the
@@ -575,6 +621,8 @@ class LoginBrowser:
         self.account_token = None
         self.discord_requests.clear()
         self.discord_headers.clear()
+        self.discord_auth_pending.clear()
+        self.discord_auth_ready.clear()
 
     def purge_profile(self):
         """Forget the browser profile once its session is safely saved."""
@@ -673,8 +721,26 @@ class LoginBrowser:
             return None
         return account.get("token") if isinstance(account, dict) else None
 
+    async def capture_discord_auth_token(self):
+        """Read the token out of finished Discord auth/MFA responses."""
+        for request_id in list(self.discord_auth_ready):
+            self.discord_auth_ready.discard(request_id)
+            try:
+                body = await self.command(
+                    "Network.getResponseBody", {"requestId": request_id}
+                )
+                payload = json.loads(body.get("body") or "")
+            except Exception:
+                continue
+            token = payload.get("token") if isinstance(payload, dict) else None
+            if isinstance(token, str) and token:
+                self.account_token = token
+                break
+
     async def read_discord_token(self):
         """Read the token Discord stored locally or sent to its own API."""
+        if not self.account_token:
+            await self.capture_discord_auth_token()
         if self.account_token:
             return self.account_token
         try:
@@ -762,6 +828,9 @@ class LoginBrowser:
             await self.command("Network.getAllCookies")
         except Exception:
             return
+        # The auth (or MFA) response body carries the token the instant Discord
+        # accepts the credentials, before the heavy client app starts loading.
+        await self.capture_discord_auth_token()
         token = self.account_token
         if not token:
             return
@@ -964,7 +1033,7 @@ class LoginBrowser:
             try:
                 process = await asyncio.create_subprocess_exec(
                     "Xvfb", f":{number}", "-screen", "0", "1100x800x24", "-nolisten", "tcp",
-                    stdout=log, stderr=log,
+                    stdout=log, stderr=log, **CHILD_SESSION_KWARGS,
                 )
             except OSError as exc:
                 await self.stop()
@@ -1024,6 +1093,9 @@ class LoginBrowser:
     async def _start_once(self, timeout=None):
         timeout = timeout or BROWSER_START_TIMEOUT
         await self.stop()
+        # Chrome children can outlive a crashed attempt. Clear them before
+        # launching another browser or a 512 MB instance will run out of memory.
+        await asyncio.to_thread(reap_orphan_browsers)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.profile_dir.chmod(0o700)
         # A crash or killed attempt can leave singleton links and a port file
@@ -1100,7 +1172,7 @@ class LoginBrowser:
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *args, env=env,
-                stdout=chromium_log, stderr=chromium_log,
+                stdout=chromium_log, stderr=chromium_log, **CHILD_SESSION_KWARGS,
             )
         except OSError as exc:
             await self.stop()
