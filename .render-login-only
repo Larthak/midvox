@@ -6,4 +6,6 @@ Open /dashboard/youtube-login (or /dashboard/instagram-login), sign in, and pres
 "Save session and close". Then delete this file and redeploy to bring the full
 bot back. The saved cookies restore from MongoDB automatically.
 
-Delete this file after the session is saved.
+Delete this file after the session is saved. Also remove the
+`COPY .render-login-only .render-login-only` line from the Dockerfile, or the
+image build will fail once the file is gone.

@@ -43,9 +43,10 @@ CHROME_BIN = login_chrome_binary()
 
 
 # A 512 MB container cannot run Chromium next to the bot and dashboard in
-# headful mode. Headless Chromium uses no Xvfb and, with single-process mode,
-# roughly half the memory. The owner can still see and interact with it through
-# the dashboard screenshots.
+# headful mode, so low-memory hosts default to headless. Login-only mode stops
+# the bot and sets LOGIN_HEADLESS=0 so the browser can be headful under Xvfb,
+# which Google requires for sign-in. The owner sees it through the dashboard
+# screenshots either way.
 LOW_MEMORY = _env_flag("MIDVOX_LOW_MEMORY") or _env_flag("LOW_MEMORY")
 _LOGIN_HEADLESS_ENV = (os.getenv("LOGIN_HEADLESS", "") or "").strip().lower()
 if _LOGIN_HEADLESS_ENV in ("0", "false", "no", "off"):
@@ -355,14 +356,27 @@ class LoginBrowser:
     def login_status(self):
         message = "Open the login browser to manage your saved session."
         if self.kind == "discord":
+            has_token = bool((os.getenv("USER_TOKEN", "") or "").strip())
             try:
                 account = json.loads(Path("/tmp/midvox-discord-login.json").read_text(encoding="utf-8"))
                 if isinstance(account, dict) and account.get("login_method") == "browser-v2":
                     message = f"Selected browser account: {account['username']} ({account['id']}). Sign in again here to change it."
+                elif has_token:
+                    message = (
+                        "No browser account saved. Bump currently uses the USER_TOKEN "
+                        "environment variable. Sign in and save here to use this "
+                        "account instead."
+                    )
                 else:
-                    message = "No selected browser login. The worker uses USER_TOKEN until you save a new login here."
+                    message = "No browser account saved and USER_TOKEN is not set. Sign in and save to choose the bump account."
             except (OSError, ValueError, KeyError, TypeError):
-                message = "No selected browser login. Sign in and save to choose the bump account."
+                message = (
+                    "No browser account saved. Bump currently uses the USER_TOKEN "
+                    "environment variable. Sign in and save here to use this "
+                    "account instead."
+                    if has_token else
+                    "No browser account saved and USER_TOKEN is not set. Sign in and save to choose the bump account."
+                )
         elif self.kind == "instagram":
             try:
                 contents = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
@@ -523,7 +537,11 @@ class LoginBrowser:
             if excerpt:
                 print(f"[{self.kind}-login] {label}: {excerpt}", flush=True)
                 excerpts.append(f"{label}: {excerpt}")
-        detail = f"The Railway login browser could not start ({reason})."
+        mode = "headless" if HEADLESS_LOGIN else "headful"
+        detail = (
+            f"The login browser could not start "
+            f"({mode} {Path(CHROME_BIN).name}: {reason})."
+        )
         if LOW_MEMORY and (
             "out of memory" in reason or "did not answer" in reason
         ):
@@ -549,7 +567,12 @@ class LoginBrowser:
         if code is None:
             return "is still running"
         if code < 0:
-            hint = " (possibly out of memory)" if code == -9 else ""
+            if code == -9:
+                hint = " (possibly out of memory)"
+            elif code == -5:
+                hint = " (crash; try the headful login-only mode or paste cookies)"
+            else:
+                hint = ""
             return f"was killed by signal {-code}{hint}"
         return f"exited with code {code}"
 
@@ -568,8 +591,9 @@ class LoginBrowser:
             except OSError as exc:
                 await self.stop()
                 raise ValueError(
-                    "The Railway login browser could not start (Xvfb is missing: "
-                    f"{exc.strerror or exc}). Check the deployment image."
+                    "The login browser could not start (Xvfb is missing: "
+                    f"{exc.strerror or exc}). Check the deployment image, or set "
+                    "LOGIN_HEADLESS=1 to skip the virtual display."
                 ) from exc
             for _ in range(30):
                 if process.returncode is not None:
@@ -586,7 +610,7 @@ class LoginBrowser:
         detail = ", ".join(failures[-3:]) or "no free display"
         await self.stop()
         raise ValueError(
-            f"The Railway login browser could not start (Xvfb: {detail}). "
+            f"The login browser could not start (Xvfb: {detail}). "
             "Check the [login] lines in the deployment log."
         )
 
@@ -601,14 +625,15 @@ class LoginBrowser:
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                 f"--user-data-dir={self.profile.name}", "--window-size=1100,800"]
         if HEADLESS_LOGIN:
-            # No Xvfb and no separate renderer keeps the browser close to the
-            # memory already available on a 512 MB instance.
+            # No Xvfb needed. Separate small renderer instead of the old
+            # --single-process/--no-zygote pair, which crashed modern Chrome
+            # with SIGTRAP before the DevTools endpoint came up.
             args.extend([
-                "--headless=new", "--single-process", "--no-zygote",
+                "--headless=new",
                 "--disable-extensions", "--renderer-process-limit=1",
                 "--disable-background-networking", "--disable-component-update",
                 "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter",
-                "--js-flags=--max-old-space-size=96",
+                "--js-flags=--max-old-space-size=128",
                 "--lang=en-US",
                 "--disable-features=Translate,BackForwardCache,"
                 "CalculateNativeWinOcclusion,site-per-process,IsolateOrigins,"
@@ -630,7 +655,7 @@ class LoginBrowser:
         env = dict(os.environ)
         if self.display_name:
             env["DISPLAY"] = self.display_name
-        mode = "headless single-process" if HEADLESS_LOGIN else "headful"
+        mode = "headless" if HEADLESS_LOGIN else "headful"
         print(
             f"[{self.kind}-login] launching {mode} {Path(CHROME_BIN).name} "
             f"(start timeout {BROWSER_START_TIMEOUT:.0f}s)",
@@ -644,7 +669,7 @@ class LoginBrowser:
         except OSError as exc:
             await self.stop()
             raise ValueError(
-                "The Railway login browser could not start "
+                "The login browser could not start "
                 f"({Path(CHROME_BIN).name} is missing: {exc.strerror or exc}). "
                 "Check the deployment image."
             ) from exc

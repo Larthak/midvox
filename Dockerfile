@@ -160,6 +160,10 @@ COPY docker/youtube_session_server.py /opt/youtube-session/server.py
 COPY docker/youtube_login_server.py /opt/youtube-session/login.py
 COPY docker/youtube_session_store.py /opt/youtube-session/youtube_session_store.py
 COPY start.sh start.sh
+# The login-only marker must exist inside the image; Render builds from this
+# Dockerfile, not a bind mount of the repo. Remove this COPY when the marker is
+# deleted after the one-time login.
+COPY .render-login-only .render-login-only
 RUN test -x /usr/local/bin/bgutil-pot \
     && python -m py_compile /opt/youtube-session/server.py /opt/youtube-session/login.py /opt/youtube-session/youtube_session_store.py \
     && sed -i 's/\r$//' start.sh && bash -n start.sh

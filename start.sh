@@ -115,9 +115,14 @@ fi
 LOGIN_ONLY="${LOGIN_ONLY:-auto}"
 if [ "$LOGIN_ONLY" = "auto" ]; then
   LOGIN_ONLY=0
-  if [ -f "$ROOT/.render-login-only" ] && { [ "${RENDER:-}" = "true" ] || [ -n "${RENDER_EXTERNAL_URL:-}" ]; }; then
-    LOGIN_ONLY=1
+  MARKER="no"
+  if [ -f "$ROOT/.render-login-only" ]; then
+    MARKER="yes"
+    if [ "${RENDER:-}" = "true" ] || [ -n "${RENDER_EXTERNAL_URL:-}" ]; then
+      LOGIN_ONLY=1
+    fi
   fi
+  echo "Login-only detection: marker=$MARKER RENDER=${RENDER:-unset} login_only=$LOGIN_ONLY"
 fi
 if [ "$LOGIN_ONLY" = "1" ]; then
   # With the bot off there is room for a real window under Xvfb. Google
