@@ -26,12 +26,14 @@ async function browserProxy(req: NextRequest) {
       cache: "no-store",
       signal: AbortSignal.timeout(180000),
     });
+    const saved = response.headers.get("x-midvox-login-saved");
     return new Response(await response.arrayBuffer(), {
       status: response.status,
       headers: {
         "Content-Type": response.headers.get("content-type") || "application/json",
         "Cache-Control": "no-store, private",
         "X-Content-Type-Options": "nosniff",
+        ...(saved ? { "X-Midvox-Login-Saved": saved } : {}),
       },
     });
   } catch (error) {

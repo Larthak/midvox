@@ -157,6 +157,14 @@ def reap_orphan_browsers():
 def youtube_cookie_header(cookies):
     selected = {c["name"]: c["value"] for c in cookies
                 if c.get("domain", "").lstrip(".") in ("youtube.com", "www.youtube.com")}
+    # Google sets the same auth cookies on .google.com before the redirect back
+    # to YouTube. Use them when the YouTube copies are not written yet, so a
+    # crash while the heavy YouTube page loads cannot lose a completed sign-in.
+    for cookie in cookies:
+        name = cookie.get("name")
+        domain = str(cookie.get("domain", "")).lstrip(".").lower()
+        if domain in ("google.com", "www.google.com") and name in _GOOGLE_AUTH_COOKIES:
+            selected.setdefault(name, cookie.get("value"))
     if not any(name in selected for name in ("SID", "__Secure-1PSID", "__Secure-3PSID")):
         raise ValueError("Finish signing in to YouTube before saving the session.")
     return "; ".join(f"{name}={value}" for name, value in selected.items())
@@ -311,7 +319,10 @@ class LoginBrowser:
         # DevToolsActivePort. Fixed ports collide with orphaned browsers after
         # a redeploy and make every later login attempt fail.
         self.debug_port = None
-        self.process = self.display = self.profile = self.session = None
+        self.process = self.display = self.session = None
+        # A fixed profile keeps the Google session if Chrome dies mid-login, so
+        # reopening the browser resumes the same login instead of starting over.
+        self.profile_dir = Path(tempfile.gettempdir()) / f"midvox-{kind}-login-profile"
         self.log_handles = []
         self.socket = None
         self.sequence = 0
@@ -320,6 +331,11 @@ class LoginBrowser:
         self.discord_headers = {}
         self.last_used = time.monotonic()
         self.lock = asyncio.Lock()
+        self.last_cookie_check = 0.0
+        self.auto_saved = False
+        self.auto_saved_backed_up = False
+        self.auto_saved_at = 0.0
+        self.watcher = None
 
     async def command(self, method, params=None):
         if not self.socket or self.socket.closed:
@@ -404,13 +420,44 @@ class LoginBrowser:
                 if saved else
                 "No Instagram session saved. Sign in and save to enable Reel downloads."
             )
+        else:
+            if self.auto_saved:
+                backup = (
+                    "encrypted in MongoDB"
+                    if self.auto_saved_backed_up else
+                    "saved in this container only; retry Save session when the database is reachable"
+                )
+                message = (
+                    f"YouTube session captured automatically and {backup}. "
+                    "You can close the browser and redeploy the full bot."
+                )
+            else:
+                try:
+                    contents = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
+                    saved = bool(youtube_browser_cookies(contents))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    saved = False
+                message = (
+                    "A YouTube session is saved. Sign in again here to replace it."
+                    if saved else
+                    "No YouTube session saved. Sign in; it is captured automatically "
+                    "the moment Google finishes, even if the page then runs out of memory."
+                )
         return {
             "message": message,
             "running": bool(self.socket and not self.socket.closed),
+            "saved": self.auto_saved,
             "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
         }
 
     async def stop(self):
+        if self.watcher is not None:
+            self.watcher.cancel()
+            try:
+                await self.watcher
+            except (asyncio.CancelledError, Exception):
+                pass
+            self.watcher = None
         if self.session:
             await self.session.close()
         for process in (self.process, self.display):
@@ -421,20 +468,93 @@ class LoginBrowser:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
-        if self.profile:
-            self.profile.cleanup()
+        # The profile intentionally survives a crash: reopening resumes the
+        # same Google/Instagram session instead of starting over.
         for handle in self.log_handles:
             try:
                 handle.close()
             except OSError:
                 pass
         self.log_handles.clear()
-        self.process = self.display = self.profile = self.session = self.socket = None
+        self.process = self.display = self.session = self.socket = None
         self.display_name = None
         self.debug_port = None
         self.account_token = None
         self.discord_requests.clear()
         self.discord_headers.clear()
+
+    def purge_profile(self):
+        """Forget the browser profile once its session is safely saved."""
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+        self.auto_saved = False
+        self.auto_saved_backed_up = False
+        self.auto_saved_at = 0.0
+        self.last_cookie_check = 0.0
+
+    async def maybe_autosave(self):
+        """Persist cookies as soon as sign-in completes.
+
+        Chrome can be OOM-killed while the heavy YouTube app loads right after a
+        Google sign-in. Saving the moment the auth cookies appear means a crash
+        cannot lose the login. Runs inside the request lock, so it never races a
+        screenshot or an input command on the same DevTools socket.
+        """
+        if self.kind not in ("youtube", "instagram") or self.auto_saved:
+            return
+        now = time.monotonic()
+        if now - self.last_cookie_check < 0.8:
+            return
+        self.last_cookie_check = now
+        try:
+            cookies = (await self.command("Network.getAllCookies")).get("cookies", [])
+        except Exception:
+            return
+        try:
+            header = (
+                instagram_cookie_header if self.kind == "instagram"
+                else youtube_cookie_header
+            )(cookies)
+        except ValueError:
+            return
+        self.save_cookie_header(self.kind, header)
+        backed_up = False
+        try:
+            from youtube_session_store import transfer
+            backed_up = await asyncio.to_thread(transfer, kind=self.kind)
+        except Exception:
+            backed_up = False
+        self.auto_saved = True
+        self.auto_saved_backed_up = bool(backed_up)
+        self.auto_saved_at = time.monotonic()
+        label = "Instagram" if self.kind == "instagram" else "YouTube"
+        print(
+            f"[{self.kind}-login] {label} session captured automatically "
+            f"(mongodb backup: {'ok' if backed_up else 'failed'})",
+            flush=True,
+        )
+        try:
+            # Leave the heavy authenticated page before it exhausts memory.
+            await self.command("Page.navigate", {"url": "about:blank"})
+        except Exception:
+            pass
+        try:
+            self.restart_cobalt()
+        except Exception:
+            pass
+
+    async def autosave_watcher(self):
+        """Capture the session even if the dashboard tab stops polling."""
+        try:
+            while self.socket is not None and not self.socket.closed:
+                await asyncio.sleep(1)
+                if self.socket is None or self.socket.closed:
+                    return
+                async with self.lock:
+                    await self.maybe_autosave()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     @staticmethod
     def read_cookie_store():
@@ -576,7 +696,7 @@ class LoginBrowser:
 
     def read_debug_port(self):
         try:
-            contents = (Path(self.profile.name) / "DevToolsActivePort").read_text(encoding="utf-8")
+            contents = (Path(self.profile_dir) / "DevToolsActivePort").read_text(encoding="utf-8")
             port = int(contents.splitlines()[0].strip())
         except (OSError, ValueError, IndexError):
             return None
@@ -637,28 +757,32 @@ class LoginBrowser:
 
     async def start(self):
         await self.stop()
-        self.profile = tempfile.TemporaryDirectory(prefix=f"midvox-{self.kind}-login-")
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        self.profile_dir.chmod(0o700)
         if not HEADLESS_LOGIN:
             await self.start_display()
         args = [CHROME_BIN, "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--no-first-run", "--no-default-browser-check", "--password-store=basic",
                 "--mute-audio", "--remote-allow-origins=*",
                 "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
-                f"--user-data-dir={self.profile.name}",
+                f"--user-data-dir={self.profile_dir}",
                 f"--window-size={VIEWPORT_WIDTH},{VIEWPORT_HEIGHT}",
                 "--disable-background-timer-throttling",
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
-                "--disable-hang-monitor"]
+                "--disable-hang-monitor",
+                # Both modes skip background work so a 512 MB instance keeps
+                # memory and CPU for the sign-in page itself.
+                "--disable-extensions", "--disable-background-networking",
+                "--disable-component-update", "--disable-default-apps",
+                "--disable-breakpad", "--disable-crash-reporter"]
         if HEADLESS_LOGIN:
             # No Xvfb needed. Separate small renderer instead of the old
             # --single-process/--no-zygote pair, which crashed modern Chrome
             # with SIGTRAP before the DevTools endpoint came up.
             args.extend([
                 "--headless=new",
-                "--disable-extensions", "--renderer-process-limit=1",
-                "--disable-background-networking", "--disable-component-update",
-                "--disable-default-apps", "--disable-breakpad", "--disable-crash-reporter",
+                "--renderer-process-limit=1",
                 "--js-flags=--max-old-space-size=128",
                 "--lang=en-US",
                 "--disable-features=Translate,BackForwardCache,"
@@ -669,10 +793,16 @@ class LoginBrowser:
             # Headful under Xvfb with normal browser flags. Google rejects
             # headless Chromium and spoofed user agents at sign-in.
             args.extend([
-                "--js-flags=--max-old-space-size=192",
+                "--js-flags=--max-old-space-size=128",
                 "--lang=en-US",
                 "--disable-blink-features=AutomationControlled",
                 "--window-position=0,0",
+                # 512 MB cannot host one renderer per site. Turn site isolation
+                # off so sign-in does not spawn extra renderer processes.
+                "--renderer-process-limit=1",
+                "--disable-site-isolation-trials",
+                "--disable-features=site-per-process,IsolateOrigins,"
+                "CalculateNativeWinOcclusion,Translate,BackForwardCache",
             ])
         args.append("about:blank" if self.kind in ("youtube", "instagram") else self.url)
         if self.kind == "youtube" and os.getenv("COBALT_PROXY_URL"):
@@ -761,6 +891,7 @@ class LoginBrowser:
                         if cookies:
                             await self.command("Network.setCookies", {"cookies": cookies})
                         await self.command("Page.navigate", {"url": self.url})
+                        self.watcher = asyncio.create_task(self.autosave_watcher())
                     return
             except Exception as exc:
                 reason = f"{type(exc).__name__} while attaching to Chromium"
@@ -782,9 +913,17 @@ class LoginBrowser:
                 if request.method == "GET":
                     if not self.socket:
                         raise BrowserUnavailable("Open the login browser first.")
+                    # Capture the session before painting: if the renderer is
+                    # about to die, the cookies are already safe.
+                    await self.maybe_autosave()
                     shot = await self.screenshot()
-                    return web.Response(body=base64.b64decode(shot["data"]), content_type="image/jpeg",
-                                        headers={"Cache-Control": "no-store"})
+                    headers = {"Cache-Control": "no-store"}
+                    if self.auto_saved:
+                        headers["X-Midvox-Login-Saved"] = (
+                            "1" if self.auto_saved_backed_up else "local"
+                        )
+                    return web.Response(body=base64.b64decode(shot["data"]),
+                                        content_type="image/jpeg", headers=headers)
                 data = await request.json()
                 action = data.get("action")
                 if action == "start":
@@ -819,6 +958,11 @@ class LoginBrowser:
                 elif action in ("youtube", "discord", "instagram"):
                     if action != self.kind:
                         raise ValueError("Wrong login service")
+                    # A fresh visit means the owner may sign in again, so allow
+                    # another automatic capture of the new session.
+                    self.auto_saved = False
+                    self.auto_saved_backed_up = False
+                    self.last_cookie_check = 0.0
                     await self.command("Page.navigate", {"url": self.url})
                 elif action == "scroll":
                     await self.command("Input.dispatchMouseEvent", {
@@ -868,6 +1012,7 @@ class LoginBrowser:
                         except ProcessLookupError:
                             pass
                     await self.stop()
+                    self.purge_profile()
                     return web.json_response({"message": f"Saved Discord account {account['username']} ({account['id']}) and encrypted it in MongoDB. Bump will use this login instead of USER_TOKEN within 60 seconds."})
                 elif action == "save":
                     cookies = (await self.command("Network.getAllCookies"))["cookies"]
@@ -887,6 +1032,7 @@ class LoginBrowser:
                         raise ValueError("Session saved in this container, but the encrypted MongoDB backup failed. Keep this browser open and retry Save session after checking the database connection.")
                     restarted = self.restart_cobalt()
                     await self.stop()
+                    self.purge_profile()
                     tail = (
                         "Cobalt is restarting."
                         if restarted else
@@ -910,6 +1056,7 @@ class LoginBrowser:
                             "redeploy; check the database and paste again."
                         )
                     restarted = self.restart_cobalt()
+                    self.purge_profile()
                     label = "Instagram" if self.kind == "instagram" else "YouTube"
                     tail = (
                         "Cobalt is restarting."

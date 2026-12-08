@@ -51,6 +51,12 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
         setMessage(detail);
         return false;
       }
+      const saved = response.headers.get("X-Midvox-Login-Saved");
+      if (saved === "1") {
+        setMessage("Session captured automatically and backed up in MongoDB. You can press Close browser now.");
+      } else if (saved === "local") {
+        setMessage("Session captured, but the MongoDB backup failed. Keep the browser open and press Save session after checking the database.");
+      }
       const url = URL.createObjectURL(await response.blob());
       if (imageUrl.current) URL.revokeObjectURL(imageUrl.current);
       imageUrl.current = url;
