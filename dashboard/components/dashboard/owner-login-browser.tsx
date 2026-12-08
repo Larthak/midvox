@@ -196,7 +196,7 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
         <Button type="submit" disabled={busy || !cookies.trim()}>{service === "discord" ? "Save token" : "Save pasted cookies"}</Button>
         <span className="text-xs text-[var(--panel-muted)]">{service === "discord" ? "Encrypted and backed up in MongoDB; bump uses it instead of USER_TOKEN." : "Encrypted and backed up in MongoDB; yt-dlp reads them on the next download."}</span>
       </div>
-    </form>}
+    </form>
     {running && <>
       <form className="flex flex-wrap gap-2" onSubmit={event => {
         event.preventDefault(); action("text", { text }); setText("");
