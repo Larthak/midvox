@@ -109,9 +109,9 @@ fi
 # session", then remove LOGIN_ONLY and redeploy; the session is restored from
 # MongoDB at the next boot and the browser is never needed again.
 #
-# The checked-in .render-login-only marker enables this automatically on Render
-# for the one-time login, without touching the other hosts. Delete the marker
-# (or set LOGIN_ONLY=0) to bring the full bot back.
+# A .render-login-only marker in the image enabled this automatically on
+# Render for the one-time login; the marker is gone now that the session is
+# saved. Set LOGIN_ONLY=1 to use it again.
 LOGIN_ONLY="${LOGIN_ONLY:-auto}"
 if [ "$LOGIN_ONLY" = "auto" ]; then
   LOGIN_ONLY=0
