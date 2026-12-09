@@ -174,9 +174,10 @@ else
   echo "Optional account worker disabled (BUMP_ENABLED=0)."
 fi
 
-# Railway's datacenter egress is rejected by YouTube even with valid cookies.
-# Run a userspace Cloudflare WARP tunnel in this same container and expose an
-# HTTP CONNECT proxy only to Cobalt. Discord and the dashboard stay direct.
+# A datacenter egress is often challenged by YouTube. Run a userspace Cloudflare
+# WARP tunnel in the same container and expose it as an HTTP CONNECT proxy. It
+# is a fallback: yt-dlp and Cobalt try the host's direct IP first, because
+# WARP's shared, changing exit IP is slower and caused "Read timed out".
 setup_warp() {
   local warp_dir="/tmp/midvox-warp"
   local proxy_port="33211"
@@ -218,17 +219,19 @@ EOF
   return 1
 }
 
-# A locally generated PoToken is designed for the same datacenter IP used by
-# Cobalt. WARP remains an opt-in fallback, because its shared proxy can accept
-# token generation yet fail the later media fetch.
+# A locally generated PoToken is bound to the egress that minted it. Keep the
+# minter on the host's own IP so it matches yt-dlp's direct attempts. WARP is
+# still available to yt-dlp and Cobalt as an explicit fallback, but it is no
+# longer the default route: its shared, changing exit IP caused the slow
+# "Read timed out" downloads.
 if [ "$LOGIN_ONLY" = "1" ]; then
   unset COBALT_PROXY_URL
-  echo "Login-only mode: the login browser uses Render's direct egress."
+  echo "Login-only mode: the login browser uses the host's direct egress."
 elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
   setup_warp || true
 else
   unset COBALT_PROXY_URL
-  echo "Cobalt egress: Railway direct IP with matching local YouTube session."
+  echo "Downloads use the host's direct IP (set YTDLP_PROXY for a better egress)."
 fi
 
 if [ "$LOGIN_ONLY" = "1" ]; then
@@ -253,12 +256,10 @@ echo "Starting local YouTube session generator on port $YT_SESSION_PORT..."
 (
   cd /opt/youtube-session || exit 1
   set -o pipefail
-  if [ -n "${COBALT_PROXY_URL:-}" ]; then
-    export HTTP_PROXY="$COBALT_PROXY_URL"
-    export HTTPS_PROXY="$COBALT_PROXY_URL"
-    export GLOBAL_AGENT_HTTP_PROXY="$COBALT_PROXY_URL"
-    export NO_PROXY="127.0.0.1,localhost"
-  fi
+  # yt-dlp sends the proxy of each attempt in the token request, so the
+  # adapter mints a token on that exact egress. Keep this process off any
+  # inherited HTTP proxy so a direct request cannot be silently rerouted.
+  unset HTTP_PROXY HTTPS_PROXY GLOBAL_AGENT_HTTP_PROXY
   # The Rust minter runs on demand and exits after renewal. Only this small
   # adapter remains resident, leaving memory available for Cobalt downloads.
   COBALT_PROXY_URL="${COBALT_PROXY_URL:-}" \

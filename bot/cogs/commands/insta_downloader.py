@@ -496,11 +496,33 @@ class InstaDownloader(commands.Cog):
         attempts = []
         seen = set()
 
-        def add(options):
+        def add(label, options):
             key = tuple(sorted((name, str(value)) for name, value in options.items()))
             if key not in seen:
                 seen.add(key)
-                attempts.append(options)
+                attempts.append((label, options))
+
+        # yt-dlp egress, in order: the host's own IP, then any explicitly
+        # configured proxy, then WARP as a last resort. WARP is a shared
+        # Cloudflare tunnel with a changing exit IP, so making it the default
+        # is what caused the slow "Read timed out" downloads. A better IP can
+        # be supplied without code changes through YTDLP_PROXY (comma
+        # separated, http or socks).
+        def _proxy_list(value):
+            return [entry.strip() for entry in (value or "").split(",") if entry.strip()]
+
+        egresses = [
+            (f"proxy{index + 1}", {"proxy": proxy})
+            for index, proxy in enumerate(_proxy_list(
+                os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
+            ))
+        ]
+        # The host's own IP is the free default and is tried after any
+        # explicitly configured proxy.
+        egresses.append(("direct", {}))
+        warp_proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
+        if warp_proxy and not _env_flag("YTDLP_DISABLE_WARP"):
+            egresses.append(("warp", {"proxy": warp_proxy}))
 
         if source == "youtube":
             cookie_file = youtube_cookie_file()
@@ -546,74 +568,75 @@ class InstaDownloader(commands.Cog):
                 heights = []
                 max_size = source_cap(upload_limit)
 
-            youtube_base = {
-                **base,
-                "format": youtube_format(heights[0] if heights else None),
-                "merge_output_format": "mp4",
-                "max_filesize": max_size,
-            }
-            # When the container routes Cobalt through WARP, yt-dlp must use
-            # the same egress or YouTube rejects the WARP-minted PoToken.
-            proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
-            if proxy:
-                youtube_base["proxy"] = proxy
             pot_server = (
                 os.getenv("YOUTUBE_POT_SERVER")
                 or os.getenv("YOUTUBE_SESSION_SERVER")
                 or "http://127.0.0.1:8081"
             ).strip().rstrip("/")
-            pot_options = {
-                **youtube_base,
-                "extractor_args": {
-                    # The bgutil provider supplies the GVS/player PoTokens
-                    # that YouTube now requires from datacenter IPs.
-                    "youtube": {
-                        "player_client": [
-                            "web", "mweb", "tv", "ios", "android_vr",
-                            "web_embedded",
-                        ],
+
+            for label, egress in egresses:
+                youtube_base = {
+                    **base,
+                    **egress,
+                    "format": youtube_format(heights[0] if heights else None),
+                    "merge_output_format": "mp4",
+                    "max_filesize": max_size,
+                }
+                pot_options = {
+                    **youtube_base,
+                    "extractor_args": {
+                        # The bgutil provider supplies the GVS/player PoTokens
+                        # that YouTube now requires from datacenter IPs.
+                        "youtube": {
+                            "player_client": [
+                                "web", "mweb", "tv", "ios", "android_vr",
+                                "web_embedded",
+                            ],
+                        },
+                        "youtubepot-bgutilhttp": {
+                            "base_url": [pot_server],
+                        },
                     },
-                    "youtubepot-bgutilhttp": {
-                        "base_url": [pot_server],
-                    },
-                },
-            }
-            if low_memory:
-                # yt-dlp aborts a download that exceeds max_filesize instead of
-                # picking a smaller format. Try each height in turn so one
-                # oversized rendition cannot fail the link.
-                for height in heights:
-                    options = {**pot_options, "format": youtube_format(height)}
+                }
+                if low_memory:
+                    # yt-dlp aborts a download that exceeds max_filesize instead
+                    # of picking a smaller format. Try each height in turn so one
+                    # oversized rendition cannot fail the link.
+                    for height in heights:
+                        options = {**pot_options, "format": youtube_format(height)}
+                        if cookie_file:
+                            # Prefer the authenticated attempt first: a
+                            # datacenter IP is usually rejected without it.
+                            add(label, {**options, "cookiefile": cookie_file})
+                        add(label, options)
+                else:
+                    # Public Shorts first use the cookie-free BotGuard session so
+                    # a stale owner cookie can never block them.
+                    add(label, pot_options)
                     if cookie_file:
-                        # Prefer the authenticated attempt first: Render's
-                        # datacenter IP is usually rejected without it.
-                        add({**options, "cookiefile": cookie_file})
-                    add(options)
-            else:
-                # Public Shorts first use the cookie-free BotGuard session so
-                # a stale owner cookie can never block them.
-                add(pot_options)
-                if cookie_file:
-                    add({**youtube_base, "cookiefile": cookie_file})
-                    add({**pot_options, "cookiefile": cookie_file})
-                add(dict(youtube_base))
+                        add(label, {**youtube_base, "cookiefile": cookie_file})
+                        add(label, {**pot_options, "cookiefile": cookie_file})
+                    add(label, dict(youtube_base))
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()
-            if cookie_file or username:
-                authenticated = dict(base)
+            for label, egress in egresses:
+                direct = {**base, **egress}
+                if cookie_file or username:
+                    authenticated = dict(direct)
+                    if cookie_file:
+                        authenticated["cookiefile"] = cookie_file
+                    if username:
+                        authenticated["username"] = username
+                        authenticated["password"] = password
+                    add(label, authenticated)
                 if cookie_file:
-                    authenticated["cookiefile"] = cookie_file
-                if username:
-                    authenticated["username"] = username
-                    authenticated["password"] = password
-                add(authenticated)
-            add(dict(base))
-            if cookie_file:
-                add({**base, "cookiefile": cookie_file})
+                    add(label, {**direct, "cookiefile": cookie_file})
+                add(label, dict(direct))
 
         last_error = None
-        auth_failures = 0
+        egress_failures = {}
+        blocked_egress = set()
         try:
             attempt_seconds = float(os.getenv("YTDLP_SECONDS", "240"))
         except (TypeError, ValueError):
@@ -623,7 +646,20 @@ class InstaDownloader(commands.Cog):
             "sign in", "not a bot", "confirm you", "page needs to be reloaded",
             "login required", "cookies for the authentication",
         )
-        for options in attempts:
+        # A timeout or reset usually means the whole egress is unusable, not
+        # that one rendition is bad, so fail over instead of trying every
+        # height on a dead route.
+        transport_markers = (
+            "timed out", "timeout", "connection reset", "connection aborted",
+            "connection refused", "network is unreachable",
+            "temporary failure in name resolution",
+        )
+        egress_order = list(dict.fromkeys(label for label, _ in attempts))
+        last_label = ""
+        for label, options in attempts:
+            if label in blocked_egress:
+                continue
+            last_label = label
             if time.monotonic() >= deadline:
                 if last_error is None:
                     last_error = (
@@ -641,7 +677,7 @@ class InstaDownloader(commands.Cog):
                             ydl, url, upload_limit, compress=True
                         )
                 if path and os.path.isfile(path) and is_valid_video(path):
-                    print(f"[InstaDL] yt-dlp downloaded {source} successfully")
+                    print(f"[InstaDL] yt-dlp downloaded {source} via {label}")
                     return path, None
                 if path and os.path.exists(path):
                     try:
@@ -655,27 +691,37 @@ class InstaDownloader(commands.Cog):
                     )
             except Exception as error:
                 last_error = error
-                print(f"[InstaDL] yt-dlp attempt failed for {url}: {error}")
+                print(f"[InstaDL] yt-dlp attempt failed via {label} for {url}: {error}")
                 lowered = str(error).lower()
-                if source == "youtube" and any(
-                    marker in lowered for marker in auth_markers
-                ):
-                    auth_failures += 1
-                    # A login/IP block is not format specific: once both the
-                    # cookie-backed and cookie-free attempts fail, lower
-                    # heights only waste several more minutes.
-                    if auth_failures >= (2 if cookie_file else 1):
-                        print(
-                            "[InstaDL] YouTube rejected this session/IP; "
-                            "skipping lower qualities "
-                            "(refresh YOUTUBE_COOKIES or check WARP)"
-                        )
-                        break
+                if any(marker in lowered for marker in auth_markers + transport_markers):
+                    egress_failures[label] = egress_failures.get(label, 0) + 1
+                    # A login/IP block or a dead network path is not format
+                    # specific: once the same egress fails twice, move on to
+                    # the next egress instead of spending minutes on heights.
+                    needed = 2 if (source == "youtube" and cookie_file) else 1
+                    if egress_failures[label] >= needed:
+                        blocked_egress.add(label)
+                        upcoming = [
+                            name for name in egress_order
+                            if name not in blocked_egress
+                        ]
+                        if upcoming:
+                            print(
+                                f"[InstaDL] {label} egress rejected; "
+                                f"trying {upcoming[0]}"
+                            )
+                        else:
+                            print(
+                                f"[InstaDL] every egress ({', '.join(egress_order)}) "
+                                "was rejected; refresh the login or set YTDLP_PROXY"
+                            )
                 else:
-                    auth_failures = 0
+                    egress_failures[label] = 0
 
         if last_error:
             reason = str(last_error).strip()[:300]
+            if last_label:
+                reason = f"{last_label}: {reason}"
             return None, reason or type(last_error).__name__
         return None, None
 

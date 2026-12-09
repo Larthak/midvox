@@ -128,6 +128,13 @@ def create_app() -> FastAPI:
                 "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
                 "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
                 "warp_proxy": bool((os.getenv("COBALT_PROXY_URL") or "").strip()),
+                "ytdlp_proxy": bool(
+                    (os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL") or "").strip()
+                ),
+                "ytdlp_warp_fallback": not (
+                    (os.getenv("YTDLP_DISABLE_WARP") or "").strip().lower()
+                    in ("1", "true", "yes", "on")
+                ),
                 "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
                 "message_content_intent": bool(
                     getattr(getattr(bot, "intents", None), "message_content", False)
