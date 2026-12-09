@@ -4,10 +4,21 @@ import hashlib
 import json
 import os
 import re
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 KINDS = ("youtube", "instagram", "discord")
+
+_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+_INSTAGRAM_UA = (
+    "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "
+    "SM-G991B; o1s; exynos2100; en_US; 458229237)"
+)
 
 
 def session_ids(kind):
@@ -29,6 +40,72 @@ def _key(kind):
     return "token" if kind == "discord" else kind
 
 
+def _fetch(url, headers, timeout=15):
+    """Return (status, final_url); status 0 means the host could not be reached."""
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.geturl()
+    except urllib.error.HTTPError as error:
+        return error.code, url
+    except Exception:
+        return 0, url
+
+
+def _header_value(saved, kind):
+    value = saved.get(kind) if isinstance(saved, dict) else None
+    if isinstance(value, list):
+        value = value[0] if value else ""
+    return value if isinstance(value, str) else ""
+
+
+def _usable_saved_login(kind, saved):
+    """Return True unless the provider definitively rejects the saved login.
+
+    Network failures are treated as "unknown, keep it" so a brief outage never
+    throws away a good session. A 401/403 (or a YouTube redirect to the Google
+    sign-in page) means the credential is dead, and restoring it would make
+    downloads fail while the dashboard claims a session is saved.
+    """
+    try:
+        if kind == "discord":
+            token = saved.get("token") if isinstance(saved, dict) else ""
+            if not isinstance(token, str) or not token.strip():
+                return False
+            status, _ = _fetch(
+                "https://discord.com/api/v10/users/@me",
+                {"Authorization": token, "User-Agent": "MidVox/1.0"},
+            )
+            return status not in (401, 403)
+        header = _header_value(saved, kind)
+        if not header:
+            return False
+        if kind == "instagram":
+            status, _ = _fetch(
+                "https://i.instagram.com/api/v1/accounts/current_user/",
+                {"Cookie": header, "X-IG-App-ID": "1217981644879628",
+                 "User-Agent": _INSTAGRAM_UA},
+            )
+            return status not in (401, 403)
+        status, final_url = _fetch(
+            "https://www.youtube.com/account",
+            {"Cookie": header, "User-Agent": _DESKTOP_UA,
+             "Accept-Language": "en-US,en;q=0.9"},
+        )
+        if status == 0:
+            return True
+        return "accounts.google.com" not in final_url and status < 400
+    except Exception:
+        return True
+
+
+def _database_names():
+    base = (os.getenv("MONGO_DB_NAME") or "midvox").strip().strip('"').strip("'") or "midvox"
+    user = (os.getenv("USER_DB_NAME") or f"{base}_users").strip().strip('"').strip("'")
+    system = (os.getenv("SYSTEM_DB_NAME") or base).strip().strip('"').strip("'")
+    return user or f"{base}_users", system or base
+
+
 def transfer(restore=False, kind="youtube"):
     if kind not in KINDS:
         raise ValueError("Unsupported login kind")
@@ -39,9 +116,15 @@ def transfer(restore=False, kind="youtube"):
         return False
     cipher = Fernet(base64.urlsafe_b64encode(hashlib.sha256(secret.encode()).digest()))
     path = _path(kind)
+    user_db, system_db = _database_names()
     with MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000,
                      socketTimeoutMS=5000) as client:
-        collection = client.midvox.owner_login_sessions
+        collection = client[user_db].owner_login_sessions
+        legacy_collection = (
+            client[system_db].owner_login_sessions
+            if system_db != user_db
+            else collection
+        )
         identities = session_ids(kind)
         identity = identities[0]
         if restore:
@@ -50,10 +133,34 @@ def transfer(restore=False, kind="youtube"):
                 record = collection.find_one({"_id": key})
                 if record:
                     break
+            if not record and legacy_collection is not collection:
+                # Migrate an encrypted owner login saved by the old shared
+                # database into the dedicated user database.
+                for key in identities:
+                    record = legacy_collection.find_one({"_id": key})
+                    if record:
+                        collection.replace_one(
+                            {"_id": identity},
+                            {
+                                "_id": identity,
+                                "encrypted": record["encrypted"],
+                                "saved_at": record.get("saved_at", datetime.now(timezone.utc)),
+                            },
+                            upsert=True,
+                        )
+                        legacy_collection.delete_one({"_id": record["_id"]})
+                        break
             if not record:
                 return False
             saved = json.loads(cipher.decrypt(record["encrypted"].encode()).decode())
             if not isinstance(saved, dict) or not saved.get(_key(kind)):
+                return False
+            if not _usable_saved_login(kind, saved):
+                print(
+                    f"{kind} login backup expired or signed out; skipping restore "
+                    "so downloads use a fresh or anonymous route.",
+                    flush=True,
+                )
                 return False
             # Restore only this service. YouTube and Instagram share one file,
             # so replacing it wholesale would erase the other session.
@@ -91,6 +198,8 @@ def transfer(restore=False, kind="youtube"):
                 "_id": identity, "encrypted": cipher.encrypt(contents.encode()).decode(),
                 "saved_at": datetime.now(timezone.utc),
             }, upsert=True)
+            if legacy_collection is not collection:
+                legacy_collection.delete_many({"_id": {"$in": identities}})
     return True
 
 
