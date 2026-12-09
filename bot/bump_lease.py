@@ -83,10 +83,20 @@ class BumpLease:
             except Exception as error:
                 if type(error).__name__ == "DuplicateKeyError":
                     return False
-                return True
+                # A transient database error must never grant a second live
+                # Discord session. Wait and let the supervisor retry.
+                print(
+                    f"[bump-lease] could not acquire lease ({type(error).__name__}); waiting",
+                    flush=True,
+                )
+                return False
             return bool(document and document.get("owner") == self.owner)
-        except Exception:
-            return True
+        except Exception as error:
+            print(
+                f"[bump-lease] MongoDB unavailable ({type(error).__name__}); waiting",
+                flush=True,
+            )
+            return False
 
     def renew(self):
         """Extend the lease; False means another worker took it over."""

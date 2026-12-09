@@ -184,7 +184,7 @@ if [ "$RUN_BUMP" = "1" ]; then
       if [ "$sidecar_exit" = "77" ]; then
         # A deploy overlaps the old and new container. Only one may hold a
         # Discord gateway for the user token, so this worker waits its turn.
-        echo "Another MidVox instance is bumping with this account; waiting 15s." >&2
+        echo "Another MidVox instance owns the bump lease (or MongoDB is unavailable); waiting 15s." >&2
         sleep 15
       elif [ "$sidecar_exit" = "78" ]; then
         echo "WARNING: Discord account login required; use Admin Panel > Discord login or update USER_TOKEN. Main services remain running." >&2
