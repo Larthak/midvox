@@ -129,6 +129,12 @@ def create_app() -> FastAPI:
                 "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
                 "warp_proxy": bool((os.getenv("COBALT_PROXY_URL") or "").strip()),
                 "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
+                "message_content_intent": bool(
+                    getattr(getattr(bot, "intents", None), "message_content", False)
+                ),
+                "media_cog_loaded": bot.get_cog("InstaDownloader") is not None,
+                "bump_worker_file": os.path.exists("/tmp/midvox-bump-worker.pid"),
+                "discord_login_file": os.path.exists("/tmp/midvox-discord-login.json"),
             },
         }
 
