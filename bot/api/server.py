@@ -75,7 +75,6 @@ def create_app() -> FastAPI:
     _allowed_origins = list(dict.fromkeys([
         "http://localhost:3000",
         "https://localhost:3000",
-        "https://your-vercel-url-here.vercel.app",
         *_extra_origins,
     ]))
 
@@ -123,6 +122,13 @@ def create_app() -> FastAPI:
                     if getattr(getattr(bot, "mongo", None), "last_state_sync_at", None)
                     else None
                 ),
+            },
+            "runtime": {
+                "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
+                "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
+                "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
+                "warp_proxy": bool((os.getenv("COBALT_PROXY_URL") or "").strip()),
+                "youtube_session_server": bool((os.getenv("YOUTUBE_SESSION_SERVER") or "").strip()),
             },
         }
 
