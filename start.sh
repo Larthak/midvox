@@ -74,12 +74,33 @@ export API_ENABLED=true
 export API_PORT=5001
 ROOT="$(pwd)"
 
+# Discord compares the browser UA that created a user token, the UA used for
+# REST calls and the gateway IDENTIFY. Several fingerprints for one token from
+# a datacenter IP look like a self-bot, so derive one UA from the installed
+# Chrome and share it with every process.
+if [ -z "${DISCORD_USER_AGENT:-}" ]; then
+  CHROME_BIN_PATH="$(command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+  CHROME_VERSION=""
+  if [ -n "$CHROME_BIN_PATH" ]; then
+    CHROME_VERSION="$("$CHROME_BIN_PATH" --version 2>/dev/null | awk '{print $NF}' | tr -d '\r')"
+  fi
+  case "$CHROME_VERSION" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) CHROME_VERSION="141.0.0.0" ;;
+  esac
+  export DISCORD_USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VERSION} Safari/537.36"
+  export DISCORD_BROWSER_VERSION="$CHROME_VERSION"
+fi
+export DISCORD_CLIENT_BUILD_NUMBER="${DISCORD_CLIENT_BUILD_NUMBER:-223816}"
+echo "Discord client fingerprint: ${DISCORD_USER_AGENT}"
+
 # Reduced-memory mode for 512 MB instances. The resident local Cobalt runtime
 # is the largest consumer, so low-memory mode leaves it off and lets yt-dlp (or
 # a configured hosted Cobalt provider) handle downloads. Compression stays on,
 # because refusing every file above Discord's limit fails most Reels, but it is
 # narrowed to two height attempts on a single ffmpeg thread. The dashboard heap
-# is capped and the optional bump worker stays off unless explicitly enabled.
+# is capped and the heavy Discord desktop client is left off; the small
+# aiohttp bump Gateway still runs unless BUMP_ENABLED=0.
 LOW_MEMORY="${MIDVOX_LOW_MEMORY:-${LOW_MEMORY:-0}}"
 export MIDVOX_LOW_MEMORY="$LOW_MEMORY"
 if [ "$LOW_MEMORY" = "1" ]; then
@@ -500,7 +521,7 @@ echo "Dashboard PID: $DASHBOARD_PID"
 echo "Cobalt PID: $COBALT_PID"
 echo "YouTube session PID: $YT_SESSION_PID"
 if [ -n "${BUMP_PID:-}" ]; then
-  echo "User presence sidecar PID: $BUMP_PID"
+  echo "Account worker PID: $BUMP_PID"
 fi
 if [ -n "${WARP_PID:-}" ]; then
   echo "WARP PID: $WARP_PID"

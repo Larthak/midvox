@@ -113,9 +113,18 @@ _CHROME_UA = None
 
 
 def chrome_user_agent():
-    """Match the installed Chrome version; headless UA can trip Google."""
+    """Match the installed Chrome version; headless UA can trip Google.
+
+    start.sh exports DISCORD_USER_AGENT from the same binary, so the browser
+    that creates a Discord token and the worker that uses it share one
+    fingerprint.
+    """
     global _CHROME_UA
     if _CHROME_UA is None:
+        configured = (os.getenv("DISCORD_USER_AGENT") or "").strip()
+        if configured:
+            _CHROME_UA = configured
+            return _CHROME_UA
         version = ""
         try:
             result = subprocess.run(
@@ -525,6 +534,7 @@ class LoginBrowser:
         self.auto_saved = False
         self.auto_saved_backed_up = False
         self.auto_saved_at = 0.0
+        self.discord_captured = False
         self.watcher = None
 
     async def command(self, method, params=None):
@@ -659,13 +669,17 @@ class LoginBrowser:
         }
 
     async def stop(self):
-        if self.watcher is not None:
-            self.watcher.cancel()
+        # stop() may be called by the watcher itself after it captures a
+        # Discord token. Detach first so cancelling the current task cannot
+        # interrupt the shutdown halfway through.
+        watcher = self.watcher
+        self.watcher = None
+        if watcher is not None and watcher is not asyncio.current_task():
+            watcher.cancel()
             try:
-                await self.watcher
+                await watcher
             except (asyncio.CancelledError, Exception):
                 pass
-            self.watcher = None
         if self.session:
             await self.session.close()
         for process in (self.process, self.display):
@@ -698,6 +712,7 @@ class LoginBrowser:
         self.discord_headers.clear()
         self.discord_auth_pending.clear()
         self.discord_auth_ready.clear()
+        self.discord_captured = False
 
     def purge_profile(self):
         """Forget the browser profile once its session is safely saved."""
@@ -706,6 +721,7 @@ class LoginBrowser:
         self.auto_saved_backed_up = False
         self.auto_saved_at = 0.0
         self.last_cookie_check = 0.0
+        self.discord_captured = False
 
     async def maybe_autosave(self):
         """Persist cookies as soon as sign-in completes.
@@ -782,6 +798,16 @@ class LoginBrowser:
                     return
                 async with self.lock:
                     await self.maybe_autosave()
+                    close_discord = (
+                        self.kind == "discord" and self.discord_captured
+                    )
+                if close_discord:
+                    # The browser's Discord app keeps its own Gateway socket.
+                    # With the bump worker also connected, Discord sees two
+                    # sessions for one user token and revokes it.
+                    await self.stop()
+                    self.purge_profile()
+                    return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -852,10 +878,7 @@ class LoginBrowser:
                 "https://discord.com/api/v10/users/@me",
                 headers={
                     "Authorization": token,
-                    "User-Agent": (
-                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-                    ),
+                    "User-Agent": chrome_user_agent(),
                     "X-Discord-Locale": "en-US",
                     "X-Discord-Timezone": "UTC",
                 },
@@ -918,9 +941,11 @@ class LoginBrowser:
         if not token:
             return
         if token == self.read_discord_login_token():
-            # This is the session that was already saved. Stay on the page
-            # instead of blanking it the moment the browser opens.
+            # This is the session that was already saved. Do not leave Discord
+            # open: the page holds a live Gateway, and the bump worker is about
+            # to open a second one with the same token.
             self.auto_saved = True
+            self.discord_captured = True
             return
         try:
             account, backed_up = await self.persist_discord_login(token)
@@ -934,6 +959,7 @@ class LoginBrowser:
         self.auto_saved = True
         self.auto_saved_backed_up = backed_up
         self.auto_saved_at = time.monotonic()
+        self.discord_captured = True
         print(
             f"[discord-login] Discord account {account.get('username')} "
             f"({account.get('id')}) captured automatically "
@@ -1152,6 +1178,14 @@ class LoginBrowser:
         smaller and starts reliably, so keep it as a second attempt instead of
         failing the whole login.
         """
+        # A reopened Discord browser may auto-login from its profile. Allow the
+        # watcher to recognise that saved token and close the tab again instead
+        # of leaving a second Gateway running next to the bump worker.
+        self.auto_saved = False
+        self.auto_saved_backed_up = False
+        self.auto_saved_at = 0.0
+        self.last_cookie_check = 0.0
+        self.discord_captured = False
         attempts = [self.headless]
         preferred = self.headless
         if not self.headless:
@@ -1497,6 +1531,9 @@ class LoginBrowser:
                                 "Token saved in this container, but the encrypted "
                                 "MongoDB backup failed. Check MongoDB and paste again."
                             )
+                        # Close any Discord tab that is already open so only
+                        # the bump worker holds a Gateway for this token.
+                        await self.stop()
                         self.purge_profile()
                         return web.json_response({"message": f"Saved Discord account {account['username']} ({account['id']}) and encrypted it in MongoDB. Bump will use this login instead of USER_TOKEN within 60 seconds."})
                     header = normalize_cookie_header(data.get("cookies"), self.kind)

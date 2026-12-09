@@ -17,9 +17,9 @@ _DESKTOP_UA = (
 )
 # Must match the bump worker's browser UA so the token is not validated as one
 # client and then used by another.
-_DISCORD_UA = (
+_DISCORD_UA = os.getenv("DISCORD_USER_AGENT") or (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
 )
 _INSTAGRAM_UA = (
     "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "

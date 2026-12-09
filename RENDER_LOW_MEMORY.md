@@ -100,6 +100,14 @@ memory and CPU).
   saved Discord login (Admin Panel → Discord login) or `USER_TOKEN`, plus
   `BUMP_CHANNEL_ID`. Set `BUMP_ENABLED=0` to turn it off. The heavy Electron
   desktop client is always disabled in low-memory mode.
+- Only one container may hold a Discord Gateway for the account. A MongoDB
+  lease (`bump_leases`) makes the first worker the owner; during a deploy the
+  second worker exits 77 and retries until the old container releases it. This
+  prevents Discord from revoking the token as a duplicate session.
+- The Discord login browser is closed and its profile purged as soon as the
+  token is captured or pasted, so it cannot keep a second Gateway open. All
+  Discord REST and Gateway calls use `DISCORD_USER_AGENT`, derived from the
+  installed Chrome at startup.
 - Local Cobalt is off. Set `COBALT_ENABLED=1` to force it on; it may still run
   out of memory.
 

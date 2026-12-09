@@ -20,8 +20,13 @@ TOKEN = configured_account_token()
 CHANNEL_ID = os.environ.get("BUMP_CHANNEL_ID", "")
 INTERVAL = int(os.getenv("BUMP_INTERVAL", "600"))
 DISBOARD_APP_ID = "302050872383242240"
-BROWSER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-CLIENT_BUILD_NUMBER = 223816
+BROWSER_USER_AGENT = (
+    os.getenv("DISCORD_USER_AGENT")
+    or "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+)
+BROWSER_VERSION = os.getenv("DISCORD_BROWSER_VERSION") or "141.0.0.0"
+CLIENT_BUILD_NUMBER = int(os.getenv("DISCORD_CLIENT_BUILD_NUMBER") or "223816")
 # Discord compares the browser UA, the REST client headers and the gateway
 # IDENTIFY properties. Keep every request on one stable fingerprint so a token
 # is not used by what looks like several different clients from one IP.
@@ -33,7 +38,7 @@ SUPER_PROPERTIES = base64.b64encode(
             "device": "",
             "system_locale": "en-US",
             "browser_user_agent": BROWSER_USER_AGENT,
-            "browser_version": "148.0.0.0",
+            "browser_version": BROWSER_VERSION,
             "os_version": "6",
             "referrer": "",
             "referring_domain": "",
@@ -712,7 +717,7 @@ def gateway_identify_payload() -> dict:
                 "device": "",
                 "system_locale": "en-US",
                 "browser_user_agent": BROWSER_USER_AGENT,
-                "browser_version": "148.0.0.0",
+                "browser_version": BROWSER_VERSION,
                 "os_version": "6",
                 "referrer": "",
                 "referring_domain": "",
