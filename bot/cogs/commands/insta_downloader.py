@@ -61,6 +61,16 @@ def _env_flag(name):
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _browser_user_agent():
+    """Use the same Chrome fingerprint as the login browser and PoToken server."""
+    return (
+        os.getenv("MIDVOX_BROWSER_USER_AGENT")
+        or os.getenv("DISCORD_USER_AGENT")
+        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    ).strip()
+
+
 # Instagram downloads are bounded per route so a single rate-limited fallback
 # cannot hold the "Downloading…" status open for minutes. YouTube keeps its
 # longer budget because yt-dlp may need to mint a fresh PoToken.
@@ -484,11 +494,7 @@ class InstaDownloader(commands.Cog):
             # yt-dlp warns and may miss or fail every adaptive format.
             "js_runtimes": {"node": {}},
             "http_headers": {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/140.0.0.0 Safari/537.36"
-                ),
+                "User-Agent": _browser_user_agent(),
                 "Accept-Language": "en-US,en;q=0.9",
             },
         }
@@ -584,13 +590,11 @@ class InstaDownloader(commands.Cog):
                         # The bgutil provider supplies the GVS/player PoTokens
                         # that YouTube now requires from datacenter IPs.
                         "youtube": {
-                            # Match yt-dlp's own priority (tv first). The web
-                            # client is the strictest and is the one that
-                            # raises "The page needs to be reloaded".
-                            "player_client": [
-                                "tv", "web", "mweb", "android", "ios",
-                                "web_embedded",
-                            ],
+                            # Start from yt-dlp's maintained client set, then
+                            # add the embedded client that still works with
+                            # cookies. Explicitly forcing tv/web was what
+                            # produced "The page needs to be reloaded".
+                            "player_client": ["default", "web_embedded", "mweb"],
                         },
                         "youtubepot-bgutilhttp": {
                             "base_url": [pot_server],
@@ -603,19 +607,21 @@ class InstaDownloader(commands.Cog):
                     # oversized rendition cannot fail the link.
                     for height in heights:
                         options = {**pot_options, "format": youtube_format(height)}
-                        if cookie_file:
-                            # Prefer the authenticated attempt first: a
-                            # datacenter IP is usually rejected without it.
-                            add(label, {**options, "cookiefile": cookie_file})
+                        # Anonymous first. A saved-but-stale owner cookie turns
+                        # public Shorts into "The page needs to be reloaded".
                         add(label, options)
+                        if cookie_file:
+                            # Keep cookie attempts on their own route label so
+                            # a stale login cannot block the anonymous route.
+                            add(f"{label}+cookies", {**options, "cookiefile": cookie_file})
                 else:
                     # Public Shorts first use the cookie-free BotGuard session so
                     # a stale owner cookie can never block them.
                     add(label, pot_options)
-                    if cookie_file:
-                        add(label, {**youtube_base, "cookiefile": cookie_file})
-                        add(label, {**pot_options, "cookiefile": cookie_file})
                     add(label, dict(youtube_base))
+                    if cookie_file:
+                        add(f"{label}+cookies", {**pot_options, "cookiefile": cookie_file})
+                        add(f"{label}+cookies", {**youtube_base, "cookiefile": cookie_file})
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()

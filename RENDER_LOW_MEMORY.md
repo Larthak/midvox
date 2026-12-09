@@ -122,6 +122,13 @@ The bot logs the route, the server budget, and the final reason:
 [InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
 ```
 
+`The page needs to be reloaded` means YouTube rejected the player client,
+not that the Short is unavailable. Keep `yt-dlp` current (the pin in
+`bot/requirements.txt`), and public Shorts now try the cookie-free BotGuard
+session before the saved owner cookies so a stale login cannot block them.
+The client list starts from yt-dlp's maintained `default` set plus
+`web_embedded`; forcing `tv` or `web` explicitly breaks on current YouTube.
+
 - `Sign in to confirm you're not a bot` / `The page needs to be reloaded` → the
   saved YouTube session expired, or every egress (direct, proxy, WARP) was
   rejected. Refresh the session without the browser: open **Admin Panel →

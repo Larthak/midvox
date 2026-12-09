@@ -92,6 +92,10 @@ if [ -z "${DISCORD_USER_AGENT:-}" ]; then
   export DISCORD_BROWSER_VERSION="$CHROME_VERSION"
 fi
 export DISCORD_CLIENT_BUILD_NUMBER="${DISCORD_CLIENT_BUILD_NUMBER:-223816}"
+# The YouTube login browser, yt-dlp and the PoToken minter should look like the
+# same client that created the cookies.
+export MIDVOX_BROWSER_USER_AGENT="${MIDVOX_BROWSER_USER_AGENT:-$DISCORD_USER_AGENT}"
+export MIDVOX_BROWSER_VERSION="${MIDVOX_BROWSER_VERSION:-${DISCORD_BROWSER_VERSION:-}}"
 echo "Discord client fingerprint: ${DISCORD_USER_AGENT}"
 
 # Reduced-memory mode for 512 MB instances. The resident local Cobalt runtime

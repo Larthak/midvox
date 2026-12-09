@@ -121,7 +121,11 @@ def chrome_user_agent():
     """
     global _CHROME_UA
     if _CHROME_UA is None:
-        configured = (os.getenv("DISCORD_USER_AGENT") or "").strip()
+        configured = (
+            os.getenv("MIDVOX_BROWSER_USER_AGENT")
+            or os.getenv("DISCORD_USER_AGENT")
+            or ""
+        ).strip()
         if configured:
             _CHROME_UA = configured
             return _CHROME_UA
@@ -403,7 +407,9 @@ def normalize_cookie_header(raw, kind):
     return text
 
 
-_DESKTOP_UA = (
+_DESKTOP_UA = os.getenv("MIDVOX_BROWSER_USER_AGENT") or os.getenv(
+    "DISCORD_USER_AGENT"
+) or (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )

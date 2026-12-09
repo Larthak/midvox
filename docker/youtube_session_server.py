@@ -19,7 +19,9 @@ TOKEN_TTL = max(30, int(os.getenv("YT_SESSION_TTL", "240")))
 # bot/requirements.txt. The plugin refuses a server with a different major.
 PLUGIN_VERSION = os.getenv("YT_SESSION_PLUGIN_VERSION", "2.0.2")
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    os.getenv("MIDVOX_BROWSER_USER_AGENT")
+    or os.getenv("DISCORD_USER_AGENT")
+    or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
 
