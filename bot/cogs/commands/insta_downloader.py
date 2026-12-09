@@ -80,6 +80,7 @@ class InstaDownloader(commands.Cog):
         self._recent_posts = {}
         self._duplicate_window = 120
         self._last_cobalt_error = None
+        self._last_failure_reason = ""
         self._status_label = "Downloading"
 
     @property
@@ -636,6 +637,11 @@ class InstaDownloader(commands.Cog):
                         os.remove(path)
                     except OSError:
                         pass
+                if last_error is None:
+                    last_error = (
+                        "yt-dlp returned no playable file "
+                        "(format unavailable or over max_filesize)"
+                    )
             except Exception as error:
                 last_error = error
                 print(f"[InstaDL] yt-dlp attempt failed for {url}: {error}")
@@ -712,6 +718,9 @@ class InstaDownloader(commands.Cog):
                 succeeded = bool(await self._download_and_send_inner(message, url, config, source))
         except Exception as error:
             print(f"[InstaDL] download crashed for {url}: {type(error).__name__}")
+            self._last_failure_reason = (
+                f"crash={type(error).__name__}: {str(error)[:400]}"
+            )
             try:
                 await self._send_status(
                     message.channel,
@@ -741,7 +750,13 @@ class InstaDownloader(commands.Cog):
                         await self.mongo.media_download_failures.delete_one({"_id": failure_key})
                     else:
                         await self.mongo.media_download_failures.update_one(
-                            {"_id": failure_key}, {"$set": {"failed": True}}, upsert=True,
+                            {"_id": failure_key},
+                            {"$set": {
+                                "failed": True,
+                                "source": source,
+                                "reason": (self._last_failure_reason or "")[:800],
+                            }},
+                            upsert=True,
                         )
                 except Exception:
                     print("[InstaDL] could not persist download failure history")
@@ -836,6 +851,7 @@ class InstaDownloader(commands.Cog):
         """
         loop = asyncio.get_running_loop()
         self._last_cobalt_error = None
+        self._last_failure_reason = ""
         file_path = None
         ytdlp_error = None
         upload_limit = upload_budget(
@@ -960,6 +976,16 @@ class InstaDownloader(commands.Cog):
                 print(f"[InstaDL] yt-dlp route failed: {type(error).__name__}")
 
         if not file_path:
+            cookie_status = "yes" if (
+                instagram_cookies if source == "instagram"
+                else youtube_cookie_file()
+            ) else "no"
+            self._last_failure_reason = (
+                f"source={source}; yt-dlp={ytdlp_error or 'none'}; "
+                f"cobalt={self._last_cobalt_error or 'not tried'}; "
+                f"cobalt_disabled={cobalt_disabled}; cookies={cookie_status}; "
+                f"upload_limit={upload_limit}"
+            )
             print(
                 f"[InstaDL] all download routes failed for {url} "
                 f"(yt-dlp: {ytdlp_error or 'no error'}, "
