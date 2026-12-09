@@ -827,11 +827,10 @@ class InstaDownloader(commands.Cog):
         Instagram first asks its own API with the owner session, then local
         Cobalt, the public embed page, hosted Cobalt, and finally cookie-aware
         yt-dlp. Anonymous Reels try the fast embed page first because datacenter
-        Cobalt/yt-dlp requests are usually rejected. YouTube tries local Cobalt
-        first when WARP is enabled (it shares that egress with the PoToken
-        server), then yt-dlp with the local BotGuard PoToken server, then hosted
-        Cobalt. Any route may return a file larger than the Discord budget; it
-        is compressed before upload instead of being discarded. Low-memory
+        Cobalt/yt-dlp requests are usually rejected. YouTube tries yt-dlp with
+        the saved owner cookies first, then local Cobalt and hosted Cobalt as
+        fallbacks. Any route may return a file larger than the Discord budget;
+        it is compressed before upload instead of being discarded. Low-memory
         deployments skip local Cobalt and compression so the container stays
         under 512 MB.
         """
@@ -890,7 +889,6 @@ class InstaDownloader(commands.Cog):
                 if file_path:
                     print("[InstaDL] Instagram embed downloaded successfully")
 
-        warp = bool((os.getenv("COBALT_PROXY_URL") or "").strip())
         cobalt_disabled = _env_flag("COBALT_DISABLED")
 
         async def try_ytdlp():
@@ -911,12 +909,11 @@ class InstaDownloader(commands.Cog):
                         f"({ytdlp_error or 'no error'})"
                     )
 
-        # When WARP is enabled Cobalt already owns the egress and PoToken pair
-        # that can pass YouTube's datacenter checks, so try it before yt-dlp.
-        # yt-dlp's Node runtime is the heaviest path and was what exhausted the
-        # small Render instance before a download could finish. If local Cobalt
-        # is disabled for a low-memory deployment, yt-dlp runs first instead.
-        if source == "youtube" and (not warp or cobalt_disabled):
+        # yt-dlp is the simplest route for YouTube and uses the saved owner
+        # cookies directly. Cobalt is now a fallback only: it is heavier on the
+        # 512 MB instance and depends on WARP/PoToken we no longer want on the
+        # hot path.
+        if source == "youtube":
             await try_ytdlp()
 
         if not file_path and not cobalt_disabled:
@@ -926,9 +923,6 @@ class InstaDownloader(commands.Cog):
                 )
             except Exception as error:
                 print(f"[InstaDL] local Cobalt route failed: {type(error).__name__}")
-
-        if not file_path and source == "youtube" and warp and not cobalt_disabled:
-            await try_ytdlp()
 
         # With a saved session Cobalt can return a higher-quality rendition, so
         # it runs before the embed page. The embed route already ran for

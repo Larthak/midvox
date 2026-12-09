@@ -12,7 +12,9 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 try:
@@ -248,16 +250,14 @@ def reap_orphan_browsers():
 
 
 def youtube_cookie_header(cookies):
+    # Only cookies actually scoped to youtube.com count. Google writes its own
+    # auth cookies on .google.com before the redirect back to YouTube, and an
+    # earlier build merged those in as a fallback. That produced a "saved"
+    # session that was never signed in to YouTube, so downloads failed while the
+    # dashboard reported success. Requiring a youtube.com cookie keeps capture
+    # and paste honest.
     selected = {c["name"]: c["value"] for c in cookies
-                if c.get("domain", "").lstrip(".") in ("youtube.com", "www.youtube.com")}
-    # Google sets the same auth cookies on .google.com before the redirect back
-    # to YouTube. Use them when the YouTube copies are not written yet, so a
-    # crash while the heavy YouTube page loads cannot lose a completed sign-in.
-    for cookie in cookies:
-        name = cookie.get("name")
-        domain = str(cookie.get("domain", "")).lstrip(".").lower()
-        if domain in ("google.com", "www.google.com") and name in _GOOGLE_AUTH_COOKIES:
-            selected.setdefault(name, cookie.get("value"))
+                if c.get("domain", "").lstrip(".").lower() in ("youtube.com", "www.youtube.com")}
     if not any(name in selected for name in ("SID", "__Secure-1PSID", "__Secure-3PSID")):
         raise ValueError("Finish signing in to YouTube before saving the session.")
     return "; ".join(f"{name}={value}" for name, value in selected.items())
@@ -314,11 +314,10 @@ def _cookie_domain_matches(domain, kind, name=""):
         return True
     if kind == "instagram":
         return domain == "instagram.com" or domain.endswith(".instagram.com")
-    if domain == "youtube.com" or domain.endswith(".youtube.com"):
-        return True
-    # Sign-in cookies live on google.com; other Google cookies would only make
-    # the request header larger.
-    return domain in ("google.com", "www.google.com") and name in _GOOGLE_AUTH_COOKIES
+    # YouTube-only. A .google.com export is not signed in to YouTube and the
+    # headers it produces fail every download, so reject it here instead of
+    # saving a session that looks valid.
+    return domain == "youtube.com" or domain.endswith(".youtube.com")
 
 
 def normalize_cookie_header(raw, kind):
@@ -393,6 +392,72 @@ def normalize_cookie_header(raw, kind):
     elif not names & _GOOGLE_AUTH_COOKIES:
         raise ValueError("That does not look like a signed-in YouTube session (SID is missing).")
     return text
+
+
+_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+_INSTAGRAM_UA = (
+    "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "
+    "SM-G991B; o1s; exynos2100; en_US; 458229237)"
+)
+
+
+def _fetch(url, headers, timeout=20):
+    """Return (status, final_url, body); status 0 means the host was unreachable."""
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.geturl(), response.read(200_000)
+    except urllib.error.HTTPError as error:
+        return error.code, url, error.read(200_000)
+    except Exception as error:  # network/timeout: report as unreachable, not invalid
+        return 0, url, str(error).encode("utf-8", "replace")
+
+
+def validate_youtube_header(header):
+    """Check that the cookies really sign in to YouTube; return (ok, detail)."""
+    status, final_url, _ = _fetch(
+        "https://www.youtube.com/account",
+        {"Cookie": header, "User-Agent": _DESKTOP_UA,
+         "Accept-Language": "en-US,en;q=0.9"},
+    )
+    if status == 0:
+        return False, "YouTube could not be reached to verify the cookies. Try again."
+    if "accounts.google.com" in final_url:
+        return False, (
+            "These cookies are not signed in to YouTube. Copy the Cookie header "
+            "from a youtube.com request (not google.com) after signing in."
+        )
+    if status >= 400:
+        return False, f"YouTube rejected these cookies (HTTP {status})."
+    return True, ""
+
+
+def validate_instagram_header(header):
+    """Check that the cookies sign in to Instagram; return (ok, detail)."""
+    status, _, _ = _fetch(
+        "https://i.instagram.com/api/v1/accounts/current_user/",
+        {"Cookie": header, "X-IG-App-ID": "1217981644879628",
+         "User-Agent": _INSTAGRAM_UA},
+    )
+    if status == 200:
+        return True, ""
+    if status in (401, 403):
+        return False, (
+            "Instagram rejected this sessionid (expired or copied from a signed-out "
+            "browser). Sign in at instagram.com and copy sessionid again."
+        )
+    if status == 0:
+        return False, "Instagram could not be reached to verify the session. Try again."
+    return False, f"Instagram rejected this session (HTTP {status})."
+
+
+def validate_saved_header(kind, header):
+    return (
+        validate_instagram_header if kind == "instagram" else validate_youtube_header
+    )(header)
 
 
 def normalize_discord_token(value):
@@ -1383,6 +1448,11 @@ class LoginBrowser:
                     else:
                         header = youtube_cookie_header(cookies)
                         label = "YouTube"
+                    valid, detail = await asyncio.to_thread(
+                        validate_saved_header, self.kind, header,
+                    )
+                    if not valid:
+                        raise ValueError(detail)
                     self.save_cookie_header(self.kind, header)
                     try:
                         from youtube_session_store import transfer
@@ -1412,6 +1482,11 @@ class LoginBrowser:
                         self.purge_profile()
                         return web.json_response({"message": f"Saved Discord account {account['username']} ({account['id']}) and encrypted it in MongoDB. Bump will use this login instead of USER_TOKEN within 60 seconds."})
                     header = normalize_cookie_header(data.get("cookies"), self.kind)
+                    valid, detail = await asyncio.to_thread(
+                        validate_saved_header, self.kind, header,
+                    )
+                    if not valid:
+                        raise ValueError(detail)
                     self.save_cookie_header(self.kind, header)
                     try:
                         from youtube_session_store import transfer

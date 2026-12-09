@@ -188,8 +188,10 @@ export default function OwnerLoginBrowser({ service }: { service: "youtube" | "d
       <div>
         <h2 className="text-sm font-semibold text-[var(--panel-ink)]">{service === "discord" ? "Browser crashed? Paste your Discord token" : "Browser will not start? Paste cookies"}</h2>
         <p className="mt-1 text-xs leading-5 text-[var(--panel-muted)]">{service === "discord"
-          ? "In your own browser, open Discord, then DevTools → Application → Local Storage → https://discord.com and copy the value of the token key (without the surrounding quotes). This is the lightest path on Render's free instance."
-          : `Sign in at ${label} in your own browser, then paste the request Cookie header (DevTools → Network → any request → Request Headers) or a Netscape cookies.txt export. This works on the small Render instance where the login browser runs out of memory.`}</p>
+          ? "In your own browser, open Discord, then DevTools → Application → Local Storage → https://discord.com and copy the value of the token key (without the surrounding quotes). This is the lightest, most reliable path on Render's free instance."
+          : service === "instagram"
+            ? "Sign in at instagram.com, then copy the Cookie header from any instagram.com request (DevTools → Network → a request → Request Headers → Cookie). It must contain sessionid. The dashboard checks the session with Instagram before saving, so a broken copy is rejected immediately."
+            : "Sign in at youtube.com, then copy the Cookie header from a youtube.com request (DevTools → Network → a youtube.com request → Request Headers → Cookie). Copying from google.com will not work: the dashboard verifies the cookies against YouTube and rejects a session that is not signed in."}</p>
       </div>
       <textarea value={cookies} onChange={event => setCookies(event.target.value)} rows={3} spellCheck={false} autoComplete="off" placeholder={service === "youtube" ? "SID=...; HSID=...; SSID=...; APISID=...; SAPISID=..." : service === "discord" ? "MTAw...  (the token value only)" : "sessionid=..."} className="w-full rounded-lg border border-[var(--panel-line)] bg-[var(--panel-paper)] p-2 font-mono text-xs text-[var(--panel-ink)] outline-none focus-visible:ring-2 focus-visible:ring-[#B9CF7A]" />
       <div className="flex flex-wrap items-center gap-2">
