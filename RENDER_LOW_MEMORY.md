@@ -17,12 +17,13 @@ WARP=1
 
 `WARP=1` matters: Render's datacenter IP is often challenged by YouTube and
 Instagram. MidVox now tries the direct IP first (with a PoToken minted on that
-same IP), then WARP, then any proxy configured below, so the cheap direct route
-is no longer blocked by WARP's slow, changing exit IP.
+same IP), then any proxy configured below, then WARP. The cheap direct route is
+no longer blocked by WARP's slow, changing exit IP.
 
 ### Better egress (optional)
 
-Set at least one `http://` or `https://` proxy to be tried before the direct IP:
+Set at least one `http://` or `https://` proxy to be tried after the direct IP
+fails:
 
 ```env
 YTDLP_PROXY=http://user:pass@host:port

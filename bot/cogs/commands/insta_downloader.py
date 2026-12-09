@@ -511,15 +511,11 @@ class InstaDownloader(commands.Cog):
         def _proxy_list(value):
             return [entry.strip() for entry in (value or "").split(",") if entry.strip()]
 
-        egresses = [
-            (f"proxy{index + 1}", {"proxy": proxy})
-            for index, proxy in enumerate(_proxy_list(
-                os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
-            ))
-        ]
-        # The host's own IP is the free default and is tried after any
-        # explicitly configured proxy.
-        egresses.append(("direct", {}))
+        egresses = [("direct", {})]
+        for index, proxy in enumerate(_proxy_list(
+            os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
+        )):
+            egresses.append((f"proxy{index + 1}", {"proxy": proxy}))
         warp_proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
         if warp_proxy and not _env_flag("YTDLP_DISABLE_WARP"):
             egresses.append(("warp", {"proxy": warp_proxy}))
