@@ -15,8 +15,24 @@ MIDVOX_LOW_MEMORY=1
 WARP=1
 ```
 
-`WARP=1` matters: Render's datacenter IP is rejected by YouTube and Instagram
-without a different egress.
+`WARP=1` matters: Render's datacenter IP is often challenged by YouTube and
+Instagram. MidVox now tries the direct IP first (with a PoToken minted on that
+same IP), then WARP, then any proxy configured below, so the cheap direct route
+is no longer blocked by WARP's slow, changing exit IP.
+
+### Better egress (optional)
+
+Set at least one `http://` or `https://` proxy to be tried before the direct IP:
+
+```env
+YTDLP_PROXY=http://user:pass@host:port
+# comma separated, tried in order:
+# YTDLP_PROXY=http://a:1,http://b:2
+```
+
+`MEDIA_PROXY_URL` is accepted as an alias. Each attempt sends its proxy to the
+PoToken minter, so the token is minted on the same egress that downloads the
+media. Set `YTDLP_DISABLE_WARP=1` to skip the WARP fallback entirely.
 
 Low-memory mode:
 
@@ -97,11 +113,13 @@ The bot logs the route, the server budget, and the final reason:
 [InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
 ```
 
-- `Sign in to confirm you're not a bot` → the saved YouTube session expired or
-  `WARP=1` is missing/tunnel failed. Refresh it without the browser: open
-  **Admin Panel → YouTube login**, paste the `Cookie` request header from a
-  signed-in youtube.com tab (or a Netscape `cookies.txt`), and save. The same
-  form exists for Instagram. `YOUTUBE_COOKIES` remains an alternative.
+- `Sign in to confirm you're not a bot` / `The page needs to be reloaded` → the
+  saved YouTube session expired, or every egress (direct, proxy, WARP) was
+  rejected. Refresh the session without the browser: open **Admin Panel →
+  YouTube login**, paste the `Cookie` request header from a signed-in
+  youtube.com tab (or a Netscape `cookies.txt`), and save. Then set
+  `YTDLP_PROXY` to a different IP if you have one. The same form exists for
+  Instagram. `YOUTUBE_COOKIES` remains an alternative.
 - Instagram "blocking anonymous Reel downloads" → save an Instagram login from
   the dashboard, paste its cookies, or add `INSTAGRAM_COOKIES`.
 - `all download routes failed ... container: 480 MB` → you are at the memory
