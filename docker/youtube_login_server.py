@@ -850,7 +850,15 @@ class LoginBrowser:
         try:
             async with session.get(
                 "https://discord.com/api/v10/users/@me",
-                headers={"Authorization": token, "User-Agent": "Mozilla/5.0"},
+                headers={
+                    "Authorization": token,
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+                    ),
+                    "X-Discord-Locale": "en-US",
+                    "X-Discord-Timezone": "UTC",
+                },
             ) as response:
                 if response.status != 200:
                     raise ValueError(

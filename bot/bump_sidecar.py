@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import glob
 import json
@@ -9,6 +10,7 @@ import string
 from urllib.parse import urlsplit
 
 import aiohttp
+from bump_lease import RENEW_SECONDS, BumpLease
 from desktop_health import DesktopHealth
 from desktop_awake import DesktopAwake
 from account_session import configured_account_token, saved_browser_account
@@ -19,6 +21,31 @@ CHANNEL_ID = os.environ.get("BUMP_CHANNEL_ID", "")
 INTERVAL = int(os.getenv("BUMP_INTERVAL", "600"))
 DISBOARD_APP_ID = "302050872383242240"
 BROWSER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+CLIENT_BUILD_NUMBER = 223816
+# Discord compares the browser UA, the REST client headers and the gateway
+# IDENTIFY properties. Keep every request on one stable fingerprint so a token
+# is not used by what looks like several different clients from one IP.
+SUPER_PROPERTIES = base64.b64encode(
+    json.dumps(
+        {
+            "os": "Linux",
+            "browser": "Chrome",
+            "device": "",
+            "system_locale": "en-US",
+            "browser_user_agent": BROWSER_USER_AGENT,
+            "browser_version": "148.0.0.0",
+            "os_version": "6",
+            "referrer": "",
+            "referring_domain": "",
+            "referrer_current": "",
+            "referring_domain_current": "",
+            "release_channel": "stable",
+            "client_build_number": CLIENT_BUILD_NUMBER,
+            "client_event_source": None,
+        },
+        separators=(",", ":"),
+    ).encode()
+).decode()
 API_BASE = "https://discord.com/api/v10"
 GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
 SESSION_ID = ""
@@ -66,7 +93,13 @@ async def validate_user_token(session: aiohttp.ClientSession) -> None:
     """
     async with session.get(
         f"{API_BASE}/users/@me",
-        headers={"Authorization": TOKEN, "User-Agent": BROWSER_USER_AGENT},
+        headers={
+            "Authorization": TOKEN,
+            "User-Agent": BROWSER_USER_AGENT,
+            "X-Super-Properties": SUPER_PROPERTIES,
+            "X-Discord-Locale": "en-US",
+            "X-Discord-Timezone": "UTC",
+        },
         timeout=aiohttp.ClientTimeout(total=15),
     ) as response:
         if response.status == 401:
@@ -671,19 +704,23 @@ def gateway_identify_payload() -> dict:
             "token": TOKEN,
             "capabilities": 4093,
             "properties": {
+                # Must match SUPER_PROPERTIES above. A gateway that looks like
+                # a different client than the REST calls is an easy self-bot
+                # signal, and Discord answers it by revoking the token.
                 "os": "Linux",
-                "browser": "Discord Client",
+                "browser": "Chrome",
                 "device": "",
                 "system_locale": "en-US",
-                "browser_user_agent": (
-                    "Mozilla/5.0 (X11; Linux x86_64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/148.0.0.0 Safari/537.36"
-                ),
+                "browser_user_agent": BROWSER_USER_AGENT,
                 "browser_version": "148.0.0.0",
                 "os_version": "6",
                 "referrer": "",
                 "referring_domain": "",
+                "referrer_current": "",
+                "referring_domain_current": "",
+                "release_channel": "stable",
+                "client_build_number": CLIENT_BUILD_NUMBER,
+                "client_event_source": None,
             },
             "compress": False,
             "client_state": {
@@ -771,8 +808,11 @@ async def loop():
     headers = {
         "Authorization": TOKEN,
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiZGV2aWNlIjoiIiwic3lzdGVtX2xvY2FsZSI6ImVuLVVTIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzEyMC4wLjAuMCBTYWZhcmkvNTM3LjM2IiwiYnJvd3Nlcl92ZXJzaW9uIjoiMTIwLjAuMC4wIiwib3NfdmVyc2lvbiI6IjEwIiwicmVmZXJyZXIiOiIiLCJyZWZlcnJpbmdfZG9tYWluIjoiIiwicmVmZXJyZXJfY3VycmVudCI6IiIsInJlZmVycmluZ19kb21haW5fY3VycmVudCI6IiIsInJlbGVhc2VfY2hhbm5lbCI6InN0YWJsZSIsImNsaWVudF9idWlsZF9udW1iZXIiOjIyMzgxNiwiY2xpZW50X2V2ZW50X3NvdXJjZSI6bnVsbH0=",
+        "User-Agent": BROWSER_USER_AGENT,
+        "X-Super-Properties": SUPER_PROPERTIES,
+        "X-Discord-Locale": "en-US",
+        "X-Discord-Timezone": "UTC",
+        "X-Debug-Options": "bugReporterEnabled",
     }
     print(
         f"[bump] start channel={CHANNEL_ID} random interval {INTERVAL}-{INTERVAL * 1.5:g}s",
@@ -807,40 +847,78 @@ if __name__ == "__main__":
         print("[user-session] Sign in through Admin Panel > Discord login or configure USER_TOKEN.", flush=True)
         raise SystemExit(78)
 
+    async def renew_lease(lease, stopped):
+        """Keep the shared lease fresh; shut down if another worker takes it."""
+        while not stopped.is_set():
+            try:
+                await asyncio.wait_for(stopped.wait(), timeout=RENEW_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if not await asyncio.to_thread(lease.renew):
+                print(
+                    "[user-session] another instance took over the bump lease; "
+                    "stopping this worker",
+                    flush=True,
+                )
+                stopped.set()
+                return
+
     async def main():
         with open("/tmp/midvox-bump-worker.pid", "w") as marker:
             marker.write(str(os.getpid()))
-        # Validate once before starting expensive clients. Transient failures
-        # receive bounded retries from the outer supervisor; 401 stops only
-        # this optional worker, never the primary bot.
-        async with aiohttp.ClientSession() as session:
-            await validate_user_token(session)
-        print("[user-session] credential accepted; starting independent components", flush=True)
-        account = saved_browser_account()
-        print(f"[user-session] account source: {'saved browser login ' + str(account['id']) if account else 'USER_TOKEN'}", flush=True)
-        tasks = [supervise("interaction-gateway", connect_interaction_gateway)]
-        if os.getenv("DISCORD_DESKTOP_ENABLED", "false").lower() == "true" and os.path.isfile(DISCORD_DESKTOP):
-            tasks.append(supervise("discord-desktop", discord_desktop_client))
-        else:
-            print("[user-session] desktop disabled; using lightweight bump Gateway", flush=True)
-        if CHANNEL_ID:
-            tasks.append(supervise("bump", loop))
-        else:
-            print("[bump] disabled: BUMP_CHANNEL_ID is not configured", flush=True)
-        stopped = asyncio.Event()
-        event_loop = asyncio.get_running_loop()
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            event_loop.add_signal_handler(signum, stopped.set)
-        running = asyncio.gather(*tasks)
-        shutdown = asyncio.create_task(stopped.wait())
+        # Only one container may hold a live gateway for this token. Render
+        # overlaps the old and new container during a deploy; two IDENTIFYs
+        # with one user token make Discord invalidate it.
+        lease = BumpLease(TOKEN)
+        if not await asyncio.to_thread(lease.acquire):
+            print(
+                "[user-session] another MidVox instance is already bumping with "
+                "this account; waiting for it to stop",
+                flush=True,
+            )
+            with contextlib.suppress(OSError):
+                os.remove("/tmp/midvox-bump-worker.pid")
+            raise SystemExit(77)
         try:
-            done, _ = await asyncio.wait((running, shutdown), return_when=asyncio.FIRST_COMPLETED)
-            if running in done:
-                await running
+            # Validate only after owning the lease, so a second container does
+            # not touch the token at all.
+            async with aiohttp.ClientSession() as session:
+                await validate_user_token(session)
+            print("[user-session] credential accepted; starting independent components", flush=True)
+            account = saved_browser_account()
+            print(f"[user-session] account source: {'saved browser login ' + str(account['id']) if account else 'USER_TOKEN'}", flush=True)
+            tasks = [supervise("interaction-gateway", connect_interaction_gateway)]
+            if os.getenv("DISCORD_DESKTOP_ENABLED", "false").lower() == "true" and os.path.isfile(DISCORD_DESKTOP):
+                tasks.append(supervise("discord-desktop", discord_desktop_client))
+            else:
+                print("[user-session] desktop disabled; using lightweight bump Gateway", flush=True)
+            if CHANNEL_ID:
+                tasks.append(supervise("bump", loop))
+            else:
+                print("[bump] disabled: BUMP_CHANNEL_ID is not configured", flush=True)
+            stopped = asyncio.Event()
+            event_loop = asyncio.get_running_loop()
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                event_loop.add_signal_handler(signum, stopped.set)
+            running = asyncio.gather(*tasks)
+            shutdown = asyncio.create_task(stopped.wait())
+            renewal = asyncio.create_task(renew_lease(lease, stopped))
+            try:
+                done, _ = await asyncio.wait(
+                    (running, shutdown), return_when=asyncio.FIRST_COMPLETED
+                )
+                if running in done:
+                    await running
+            finally:
+                running.cancel()
+                shutdown.cancel()
+                renewal.cancel()
+                await asyncio.gather(
+                    running, shutdown, renewal, return_exceptions=True
+                )
         finally:
-            running.cancel()
-            shutdown.cancel()
-            await asyncio.gather(running, shutdown, return_exceptions=True)
+            await asyncio.to_thread(lease.release)
 
     try:
         asyncio.run(main())

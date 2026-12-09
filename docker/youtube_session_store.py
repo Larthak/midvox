@@ -15,6 +15,12 @@ _DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 )
+# Must match the bump worker's browser UA so the token is not validated as one
+# client and then used by another.
+_DISCORD_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+)
 _INSTAGRAM_UA = (
     "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "
     "SM-G991B; o1s; exynos2100; en_US; 458229237)"
@@ -74,7 +80,7 @@ def _usable_saved_login(kind, saved):
                 return False
             status, _, _ = _fetch(
                 "https://discord.com/api/v10/users/@me",
-                {"Authorization": token, "User-Agent": "MidVox/1.0"},
+                {"Authorization": token, "User-Agent": _DISCORD_UA},
             )
             return status == 0 or status == 200
         header = _header_value(saved, kind)

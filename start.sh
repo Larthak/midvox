@@ -101,7 +101,7 @@ if [ "$LOW_MEMORY" = "1" ]; then
   # bounds the transient yt-dlp helper.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=128}"
   export DASHBOARD_NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=96}"
-  echo "Low-memory mode: local Cobalt and the bump worker are off; compression is bounded to 480p/360p."
+  echo "Low-memory mode: local Cobalt is off, the heavy Discord desktop client is off, and compression is bounded to 480p/360p."
 fi
 
 # One-time browser login mode. Keep only the dashboard and the login sidecar
@@ -160,7 +160,12 @@ if [ "$RUN_BUMP" = "1" ]; then
     while true; do
       python bump_sidecar.py 2>&1 | tee "$ROOT/bump.log"
       sidecar_exit=${PIPESTATUS[0]}
-      if [ "$sidecar_exit" = "78" ]; then
+      if [ "$sidecar_exit" = "77" ]; then
+        # A deploy overlaps the old and new container. Only one may hold a
+        # Discord gateway for the user token, so this worker waits its turn.
+        echo "Another MidVox instance is bumping with this account; waiting 15s." >&2
+        sleep 15
+      elif [ "$sidecar_exit" = "78" ]; then
         echo "WARNING: Discord account login required; use Admin Panel > Discord login or update USER_TOKEN. Main services remain running." >&2
         sleep 60
       else
