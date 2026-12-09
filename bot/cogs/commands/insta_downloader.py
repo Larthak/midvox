@@ -91,6 +91,7 @@ class InstaDownloader(commands.Cog):
         self._duplicate_window = 120
         self._last_cobalt_error = None
         self._last_failure_reason = ""
+        self._last_attempt_log = []
         self._status_label = "Downloading"
 
     @property
@@ -449,7 +450,7 @@ class InstaDownloader(commands.Cog):
             print(f"[InstaDL] hosted download failed: {type(error).__name__}")
             return None
 
-    def _ytdlp_download(self, url, upload_limit, source):
+    def _ytdlp_download(self, url, upload_limit, source, budget=None):
         """Download with yt-dlp, using owner cookies when they are worth trying."""
         try:
             import yt_dlp
@@ -529,46 +530,22 @@ class InstaDownloader(commands.Cog):
         if source == "youtube":
             cookie_file = youtube_cookie_file()
 
-            def youtube_format(height=None):
-                """Build a format selector, optionally capped at a height."""
-                if height is not None:
-                    # Low-memory: prefer a muxed mp4 so no separate audio merge
-                    # is needed, then allow adaptive H.264/AAC at the same cap.
-                    return (
-                        f"b[height<={height}][ext=mp4]/"
-                        f"bv*[height<={height}][vcodec^=avc1]"
-                        f"+ba[acodec^=mp4a]/"
-                        f"bv*[height<={height}]+ba/"
-                        f"b[height<={height}]/"
-                        f"b[ext=mp4]/b"
-                    )
-                # Prefer H.264/AAC so Discord can play the file without a
-                # second re-encode. The fallbacks still allow VP9/AV1 audio.
-                return (
-                    "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"
-                    "b[ext=mp4]/bv*+ba/b"
-                )
-
-            if low_memory:
-                # On a 512 MB instance a 1080p merge plus an ffmpeg re-encode
-                # can exhaust the container. Stay at or below the configured
-                # height and never compress. Prefer 720p when the guild's
-                # upload budget allows it, then step down so an oversized
-                # rendition never fails the whole link.
-                try:
-                    requested_height = int(
-                        os.getenv("MIDVOX_LOW_MEMORY_MAX_HEIGHT", "720")
-                    )
-                except (TypeError, ValueError):
-                    requested_height = 720
-                heights = [requested_height]
-                for fallback in (480, 360, 240):
-                    if fallback < requested_height:
-                        heights.append(fallback)
-                max_size = upload_limit
-            else:
-                heights = []
-                max_size = source_cap(upload_limit)
+            # Portrait Shorts report height as the long edge (1080x1920 =>
+            # height 1920), so a numeric height cap removes every format and
+            # yt-dlp answers "Requested format is not available". Prefer ~720p
+            # with format_sort instead, then let max_filesize drop renditions
+            # that cannot fit the upload budget.
+            format_sort = (
+                ["res:720", "fps", "vcodec:h264", "vcodec:vp9", "vcodec:av01"]
+                if low_memory
+                else ["res", "fps", "vcodec:h264", "vcodec:vp9", "vcodec:av01"]
+            )
+            youtube_format = (
+                "b[ext=mp4]/"
+                "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"
+                "bv*+ba/b"
+            )
+            max_size = upload_limit if low_memory else source_cap(upload_limit)
 
             pot_server = (
                 os.getenv("YOUTUBE_POT_SERVER")
@@ -580,7 +557,8 @@ class InstaDownloader(commands.Cog):
                 youtube_base = {
                     **base,
                     **egress,
-                    "format": youtube_format(heights[0] if heights else None),
+                    "format": youtube_format,
+                    "format_sort": format_sort,
                     "merge_output_format": "mp4",
                     "max_filesize": max_size,
                 }
@@ -601,27 +579,12 @@ class InstaDownloader(commands.Cog):
                         },
                     },
                 }
-                if low_memory:
-                    # yt-dlp aborts a download that exceeds max_filesize instead
-                    # of picking a smaller format. Try each height in turn so one
-                    # oversized rendition cannot fail the link.
-                    for height in heights:
-                        options = {**pot_options, "format": youtube_format(height)}
-                        # Anonymous first. A saved-but-stale owner cookie turns
-                        # public Shorts into "The page needs to be reloaded".
-                        add(label, options)
-                        if cookie_file:
-                            # Keep cookie attempts on their own route label so
-                            # a stale login cannot block the anonymous route.
-                            add(f"{label}+cookies", {**options, "cookiefile": cookie_file})
-                else:
-                    # Public Shorts first use the cookie-free BotGuard session so
-                    # a stale owner cookie can never block them.
-                    add(label, pot_options)
-                    add(label, dict(youtube_base))
-                    if cookie_file:
-                        add(f"{label}+cookies", {**pot_options, "cookiefile": cookie_file})
-                        add(f"{label}+cookies", {**youtube_base, "cookiefile": cookie_file})
+                # The saved owner login is what lets YouTube serve a datacenter
+                # IP, so try it first. Anonymous runs second on the same egress
+                # so a stale login still cannot block the public path.
+                if cookie_file:
+                    add(f"{label}+cookies", {**pot_options, "cookiefile": cookie_file})
+                add(label, pot_options)
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()
@@ -640,12 +603,20 @@ class InstaDownloader(commands.Cog):
                 add(label, dict(direct))
 
         last_error = None
+        attempt_log = []
+        self._last_attempt_log = attempt_log
         egress_failures = {}
         blocked_egress = set()
-        try:
-            attempt_seconds = float(os.getenv("YTDLP_SECONDS", "240"))
-        except (TypeError, ValueError):
-            attempt_seconds = 240.0
+        if budget is not None:
+            try:
+                attempt_seconds = float(budget)
+            except (TypeError, ValueError):
+                attempt_seconds = 240.0
+        else:
+            try:
+                attempt_seconds = float(os.getenv("YTDLP_SECONDS", "240"))
+            except (TypeError, ValueError):
+                attempt_seconds = 240.0
         deadline = time.monotonic() + max(30.0, attempt_seconds)
         auth_markers = (
             "sign in", "not a bot", "confirm you", "page needs to be reloaded",
@@ -659,10 +630,16 @@ class InstaDownloader(commands.Cog):
             "connection refused", "network is unreachable",
             "temporary failure in name resolution",
         )
-        egress_order = list(dict.fromkeys(label for label, _ in attempts))
+        def egress_family(name):
+            # "direct+cookies" and "direct" share one IP, so a rejected IP
+            # must stop both variants instead of retrying the same dead route.
+            return name.split("+", 1)[0]
+
+        egress_order = list(dict.fromkeys(egress_family(l) for l, _ in attempts))
         last_label = ""
         for label, options in attempts:
-            if label in blocked_egress:
+            family = egress_family(label)
+            if family in blocked_egress:
                 continue
             last_label = label
             if time.monotonic() >= deadline:
@@ -689,30 +666,33 @@ class InstaDownloader(commands.Cog):
                         os.remove(path)
                     except OSError:
                         pass
+                note = (
+                    "yt-dlp returned no playable file "
+                    "(format unavailable or over max_filesize)"
+                )
                 if last_error is None:
-                    last_error = (
-                        "yt-dlp returned no playable file "
-                        "(format unavailable or over max_filesize)"
-                    )
+                    last_error = note
+                attempt_log.append(f"{label}: {note}")
             except Exception as error:
                 last_error = error
+                attempt_log.append(f"{label}: {error}")
                 print(f"[InstaDL] yt-dlp attempt failed via {label} for {url}: {error}")
                 lowered = str(error).lower()
                 if any(marker in lowered for marker in auth_markers + transport_markers):
-                    egress_failures[label] = egress_failures.get(label, 0) + 1
+                    egress_failures[family] = egress_failures.get(family, 0) + 1
                     # A login/IP block or a dead network path is not format
-                    # specific: once the same egress fails twice, move on to
-                    # the next egress instead of spending minutes on heights.
+                    # specific: once both variants on one egress fail, move to
+                    # the next egress instead of burning the whole budget.
                     needed = 2 if (source == "youtube" and cookie_file) else 1
-                    if egress_failures[label] >= needed:
-                        blocked_egress.add(label)
+                    if egress_failures[family] >= needed:
+                        blocked_egress.add(family)
                         upcoming = [
                             name for name in egress_order
                             if name not in blocked_egress
                         ]
                         if upcoming:
                             print(
-                                f"[InstaDL] {label} egress rejected; "
+                                f"[InstaDL] {family} egress rejected; "
                                 f"trying {upcoming[0]}"
                             )
                         else:
@@ -721,13 +701,13 @@ class InstaDownloader(commands.Cog):
                                 "was rejected; refresh the login or set YTDLP_PROXY"
                             )
                 else:
-                    egress_failures[label] = 0
+                    egress_failures[family] = 0
 
         if last_error:
-            reason = str(last_error).strip()[:300]
-            if last_label:
-                reason = f"{last_label}: {reason}"
-            return None, reason or type(last_error).__name__
+            reason = "; ".join(attempt_log[-6:]) or str(last_error)
+            return None, reason.strip()[:600] or type(last_error).__name__
+        if attempt_log:
+            return None, "; ".join(attempt_log[-6:])[:600]
         return None, None
 
     async def _download_and_send(self, message, url, config, source="instagram"):

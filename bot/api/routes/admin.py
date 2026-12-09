@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from api.dependencies import get_bot
 from api.schemas import AdminStats, AdminNodeStatus, AdminConfig, AdminConfigUpdate, AdminNotification
 from typing import TYPE_CHECKING
-import os, aiosqlite
+from urllib.parse import urlsplit
+import os, aiosqlite, asyncio
 
 if TYPE_CHECKING:
     from core.midvox import midvox
@@ -129,4 +131,65 @@ async def patch_admin_config(data: AdminConfigUpdate):
         await db.commit()
     return {"status": "success"}
 
+
+class MediaDiagnoseRequest(BaseModel):
+    url: str
+    source: str = "youtube"
+    limit: int = 51380224
+    budget: float = 120
+
+
+_ALLOWED_MEDIA_HOSTS = (
+    "youtube.com", "youtu.be", "instagram.com", "instagr.am",
+)
+
+
+@router.post("/media-diagnose")
+async def media_diagnose(
+    payload: MediaDiagnoseRequest,
+    bot: "midvox" = Depends(get_bot),
+):
+    """Run one yt-dlp attempt inside the live container and return the errors.
+
+    This is the only way to see the real datacenter egress and cookie result
+    without waiting for a Discord link, and it never exposes the download to
+    the public: the admin router already requires the dashboard API key.
+    """
+    parsed = urlsplit(payload.url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not any(
+        host == allowed or host.endswith("." + allowed)
+        for allowed in _ALLOWED_MEDIA_HOSTS
+    ):
+        raise HTTPException(status_code=400, detail="Unsupported media host.")
+    if payload.source not in ("youtube", "instagram"):
+        raise HTTPException(status_code=400, detail="source must be youtube or instagram.")
+
+    cog = bot.get_cog("InstaDownloader")
+    if cog is None:
+        raise HTTPException(status_code=503, detail="InstaDownloader cog is not loaded.")
+
+    limit = max(1_000_000, min(int(payload.limit), 200_000_000))
+    budget = max(20.0, min(float(payload.budget), 180.0))
+    path, error = await asyncio.to_thread(
+        cog._ytdlp_download, payload.url, limit, payload.source, budget,
+    )
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    try:
+        import yt_dlp
+        version = getattr(
+            getattr(yt_dlp, "version", None), "__version__", "unknown"
+        )
+    except Exception:
+        version = "missing"
+    return {
+        "ok": bool(path),
+        "error": error,
+        "yt_dlp": version,
+        "attempts": list(getattr(cog, "_last_attempt_log", [])),
+    }
 
