@@ -40,7 +40,7 @@ def _key(kind):
     return "token" if kind == "discord" else kind
 
 
-def _fetch(url, headers, timeout=15):
+def _fetch(url, headers, timeout=8):
     """Return (status, final_url); status 0 means the host could not be reached."""
     request = urllib.request.Request(url, headers=headers)
     try:

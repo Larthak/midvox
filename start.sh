@@ -140,7 +140,7 @@ rm -f "$USER_DESKTOP_READY_FILE" "$USER_GATEWAY_READY_FILE"
 BUMP_PID=""
 # Restore encrypted owner logins before starting the optional account worker.
 export COOKIE_PATH=/tmp/midvox-youtube-cookies.json
-timeout 40s python /opt/youtube-session/youtube_session_store.py || echo "WARNING: Login restore timed out; continuing startup."
+timeout 90s python /opt/youtube-session/youtube_session_store.py || echo "WARNING: Login restore timed out; continuing startup."
 
 # The account worker powers /bump and linked-account interactions. Its default
 # Gateway path is a small aiohttp client (~40 MB), so it stays enabled in
