@@ -584,8 +584,11 @@ class InstaDownloader(commands.Cog):
                         # The bgutil provider supplies the GVS/player PoTokens
                         # that YouTube now requires from datacenter IPs.
                         "youtube": {
+                            # Match yt-dlp's own priority (tv first). The web
+                            # client is the strictest and is the one that
+                            # raises "The page needs to be reloaded".
                             "player_client": [
-                                "web", "mweb", "tv", "ios", "android_vr",
+                                "tv", "web", "mweb", "android", "ios",
                                 "web_embedded",
                             ],
                         },

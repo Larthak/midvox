@@ -320,6 +320,9 @@ if [ "$LOGIN_ONLY" = "1" ]; then
   echo "Login-only mode: local Cobalt is off."
 elif [ "${COBALT_DISABLED:-0}" = "1" ] && [ "${COBALT_ENABLED:-0}" != "1" ]; then
   RUN_COBALT=0
+  # The API URL is only meaningful when the sidecar runs. Clearing it keeps
+  # the bot's health output honest (Cobalt is disabled, not merely local).
+  unset COBALT_API_URL
   echo "Local Cobalt disabled; YouTube uses yt-dlp and hosted Cobalt."
 fi
 if [ "$RUN_COBALT" = "1" ] && [ ! -f /opt/cobalt/src/cobalt.js ]; then
