@@ -471,10 +471,10 @@ class InstaDownloader(commands.Cog):
             "noplaylist": True,
             "max_filesize": upload_limit,
             "overwrites": True,
-            "socket_timeout": 20,
-            "retries": 3,
-            "fragment_retries": 3,
-            "extractor_retries": 2,
+            "socket_timeout": 40,
+            "retries": 5,
+            "fragment_retries": 5,
+            "extractor_retries": 3,
             "file_access_retries": 3,
             "concurrent_fragment_downloads": 4,
             "geo_bypass": True,
@@ -614,11 +614,22 @@ class InstaDownloader(commands.Cog):
 
         last_error = None
         auth_failures = 0
+        try:
+            attempt_seconds = float(os.getenv("YTDLP_SECONDS", "240"))
+        except (TypeError, ValueError):
+            attempt_seconds = 240.0
+        deadline = time.monotonic() + max(30.0, attempt_seconds)
         auth_markers = (
             "sign in", "not a bot", "confirm you", "page needs to be reloaded",
             "login required", "cookies for the authentication",
         )
         for options in attempts:
+            if time.monotonic() >= deadline:
+                if last_error is None:
+                    last_error = (
+                        f"yt-dlp exceeded the {int(attempt_seconds)}s download budget"
+                    )
+                break
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
                     if source == "youtube":

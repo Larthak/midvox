@@ -264,7 +264,7 @@ class AuditTrail(commands.Cog):
         message = payload.cached_message
         author = message.author if message is not None else None
         actor = None
-        if _wants(guild.id):
+        if self._wants(guild.id):
             actor = await self._message_delete_actor(
                 guild, payload.channel_id,
                 getattr(author, "id", None) if author is not None else None,
@@ -318,7 +318,7 @@ class AuditTrail(commands.Cog):
         for message in list(payload.cached_messages)[:10]:
             preview.append(f"• {message.author}: {_clip(message.content, 120)}")
         actor = None
-        if _wants(guild.id):
+        if self._wants(guild.id):
             actor = await self._message_delete_actor(
                 guild, payload.channel_id, None,
                 action=discord.AuditLogAction.message_bulk_delete,
