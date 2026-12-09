@@ -124,6 +124,12 @@ def create_app() -> FastAPI:
                 ),
             },
             "runtime": {
+                # Render exposes the deployed revision. Showing it here makes
+                # it obvious whether a restart picked up the latest push.
+                "commit": (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12],
+                "discord_browser_version": (
+                    os.getenv("DISCORD_BROWSER_VERSION") or ""
+                ).strip(),
                 "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
                 "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
                 "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
