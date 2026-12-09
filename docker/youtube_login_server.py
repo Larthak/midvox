@@ -418,7 +418,7 @@ def _fetch(url, headers, timeout=20):
 
 def validate_youtube_header(header):
     """Check that the cookies really sign in to YouTube; return (ok, detail)."""
-    status, final_url, _ = _fetch(
+    status, final_url, body = _fetch(
         "https://www.youtube.com/account",
         {"Cookie": header, "User-Agent": _DESKTOP_UA,
          "Accept-Language": "en-US,en;q=0.9"},
@@ -432,17 +432,27 @@ def validate_youtube_header(header):
         )
     if status >= 400:
         return False, f"YouTube rejected these cookies (HTTP {status})."
+    compact = body.replace(b" ", b"").replace(b"\n", b"")
+    if not (
+        b'"LOGGED_IN":true' in compact
+        or b'"SIGNED_IN":true' in compact
+        or b"Sign out" in body
+    ):
+        return False, (
+            "These cookies load YouTube but are not signed in. Copy the Cookie "
+            "header from a youtube.com request after signing in."
+        )
     return True, ""
 
 
 def validate_instagram_header(header):
     """Check that the cookies sign in to Instagram; return (ok, detail)."""
-    status, _, _ = _fetch(
+    status, _, body = _fetch(
         "https://i.instagram.com/api/v1/accounts/current_user/",
         {"Cookie": header, "X-IG-App-ID": "1217981644879628",
          "User-Agent": _INSTAGRAM_UA},
     )
-    if status == 200:
+    if status == 200 and b'"user"' in body:
         return True, ""
     if status in (401, 403):
         return False, (

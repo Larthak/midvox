@@ -41,15 +41,15 @@ def _key(kind):
 
 
 def _fetch(url, headers, timeout=8):
-    """Return (status, final_url); status 0 means the host could not be reached."""
+    """Return (status, final_url, body); status 0 means the host was unreachable."""
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.status, response.geturl()
+            return response.status, response.geturl(), response.read(500_000)
     except urllib.error.HTTPError as error:
-        return error.code, url
+        return error.code, url, error.read(200_000)
     except Exception:
-        return 0, url
+        return 0, url, b""
 
 
 def _header_value(saved, kind):
@@ -63,8 +63,8 @@ def _usable_saved_login(kind, saved):
     """Return True unless the provider definitively rejects the saved login.
 
     Network failures are treated as "unknown, keep it" so a brief outage never
-    throws away a good session. A 401/403 (or a YouTube redirect to the Google
-    sign-in page) means the credential is dead, and restoring it would make
+    throws away a good session. A 401/403 (or a YouTube page that is still
+    logged out) means the credential is dead, and restoring it would make
     downloads fail while the dashboard claims a session is saved.
     """
     try:
@@ -72,29 +72,36 @@ def _usable_saved_login(kind, saved):
             token = saved.get("token") if isinstance(saved, dict) else ""
             if not isinstance(token, str) or not token.strip():
                 return False
-            status, _ = _fetch(
+            status, _, _ = _fetch(
                 "https://discord.com/api/v10/users/@me",
                 {"Authorization": token, "User-Agent": "MidVox/1.0"},
             )
-            return status not in (401, 403)
+            return status == 0 or status == 200
         header = _header_value(saved, kind)
         if not header:
             return False
         if kind == "instagram":
-            status, _ = _fetch(
+            status, _, body = _fetch(
                 "https://i.instagram.com/api/v1/accounts/current_user/",
                 {"Cookie": header, "X-IG-App-ID": "1217981644879628",
                  "User-Agent": _INSTAGRAM_UA},
             )
-            return status not in (401, 403)
-        status, final_url = _fetch(
+            return status == 0 or (status == 200 and b'"user"' in body)
+        status, final_url, body = _fetch(
             "https://www.youtube.com/account",
             {"Cookie": header, "User-Agent": _DESKTOP_UA,
              "Accept-Language": "en-US,en;q=0.9"},
         )
         if status == 0:
             return True
-        return "accounts.google.com" not in final_url and status < 400
+        if "accounts.google.com" in final_url:
+            return False
+        compact = body.replace(b" ", b"").replace(b"\n", b"")
+        return (
+            b'"LOGGED_IN":true' in compact
+            or b'"SIGNED_IN":true' in compact
+            or b"Sign out" in body
+        )
     except Exception:
         return True
 
