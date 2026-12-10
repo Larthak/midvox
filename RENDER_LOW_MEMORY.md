@@ -122,26 +122,52 @@ The bot logs the route, the server budget, and the final reason:
 [InstaDL] compressing 27s video at [480, 360] with 1 thread(s); RSS before: 312 MB
 ```
 
-`The page needs to be reloaded` means YouTube rejected the player client,
-not that the Short is unavailable. Keep `yt-dlp` current (the pin in
-`bot/requirements.txt`), and public Shorts now try the cookie-free BotGuard
-session before the saved owner cookies so a stale login cannot block them.
-The client list starts from yt-dlp's maintained `default` set plus
-`web_embedded`; forcing `tv` or `web` explicitly breaks on current YouTube.
+`/api/health` reports what is actually running: `runtime.commit`, the yt-dlp /
+`yt-dlp-ejs` / Node versions, `runtime.warp_proxy` and `runtime.warp_status`
+(the WARP boot log), `runtime.container_anon_mb` plus `runtime.top_processes`,
+and `runtime.container_oom_kills`.
 
-- `Sign in to confirm you're not a bot` / `The page needs to be reloaded` → the
-  saved YouTube session expired, or every egress (direct, proxy, WARP) was
-  rejected. Refresh the session without the browser: open **Admin Panel →
-  YouTube login**, paste the `Cookie` request header from a signed-in
-  youtube.com tab (or a Netscape `cookies.txt`), and save. Then set
-  `YTDLP_PROXY` to a different IP if you have one. The same form exists for
-  Instagram. `YOUTUBE_COOKIES` remains an alternative.
-- Instagram "blocking anonymous Reel downloads" → save an Instagram login from
-  the dashboard, paste its cookies, or add `INSTAGRAM_COOKIES`.
+**YouTube and the saved login.** A signed-in YouTube request requires yt-dlp's
+JavaScript challenge solver, and that solver needs roughly 250 MB (Node aborts
+against the 128 MB cap; QuickJS measured ~257 MB). With the bot's own ~140 MB
+and the dashboard's ~96 MB, the solver cannot run inside 512 MB: allocating
+more made the container get OOM-killed. Low-memory mode therefore skips the
+cookie route and downloads anonymously through WARP, which is the only egress
+YouTube serves formats to from a datacenter IP. Set `YTDLP_YOUTUBE_COOKIES=1`
+only on a larger instance.
+
+WARP is the critical egress here. `start.sh` registers it with retries, allows
+30 seconds for the tunnel, and retries the whole setup once. If
+`runtime.warp_proxy` is `false`, read `runtime.warp_status` for the failing
+stage (`register=`, `generate=`, `wireproxy_exited`, or the last tunnel log
+lines).
+
+- `Sign in to confirm you're not a bot` on the direct route is expected; the
+  WARP route is tried first for anonymous YouTube downloads.
+- `Requested format is not available` with cookies means the JS challenge
+  failed, which is why low-memory mode does not use cookies.
+- Instagram downloads normally succeed through WARP; the direct route often
+  returns nothing playable.
 - `all download routes failed ... container: 480 MB` → you are at the memory
   ceiling; reduce `MEDIA_SOURCE_MAX_BYTES` or disable compression.
 - If Render restarts instead of logging a failure, the container ran out of
   memory.
+
+## Operator probe
+
+`POST /api/diag/media` runs one link through the exact downloader inside the
+deployed container and returns every attempt with its elapsed time:
+
+```bash
+curl -sS https://<app>.onrender.com/api/diag/media \
+  -H "x-midvox-diag: $DASHBOARD_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"url":"https://www.youtube.com/shorts/ID","mode":"extract"}'
+```
+
+`mode` is `extract` (list formats, seconds) or `download` (fetch and delete the
+file). `cookies: false` forces the anonymous route and `clients` picks the
+yt-dlp player clients. One probe is allowed per 20 seconds.
 
 ## Optional hosted fallback
 
