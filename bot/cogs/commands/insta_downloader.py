@@ -501,7 +501,7 @@ class InstaDownloader(commands.Cog):
 
     def _ytdlp_download(
         self, url, upload_limit, source, budget=None, debug=False,
-        extract_only=False,
+        extract_only=False, clients=None,
     ):
         """Download with yt-dlp, using owner cookies when they are worth trying."""
         try:
@@ -632,8 +632,10 @@ class InstaDownloader(commands.Cog):
             # route answers anonymous requests with "Sign in to confirm you're
             # not a bot", so the WARP exit is the first anonymous attempt; the
             # direct route and any configured proxies stay as fallbacks.
-            cookie_clients = ["default", "web_embedded", "mweb"]
-            anon_clients = ["visionos", "android", "mweb"]
+            cookie_clients = list(clients) if clients else [
+                "default", "web_embedded", "mweb",
+            ]
+            anon_clients = list(clients) if clients else ["visionos", "android", "mweb"]
             node_ready = bool(_node_runtime())
             direct_egress = next(
                 (egress for name, egress in egresses if name == "direct"), {},

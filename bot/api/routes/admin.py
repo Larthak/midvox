@@ -138,6 +138,7 @@ class MediaDiagnoseRequest(BaseModel):
     limit: int = 51380224
     budget: float = 120
     mode: str = "extract"
+    clients: list[str] | None = None
 
 
 _ALLOWED_MEDIA_HOSTS = (
@@ -173,9 +174,15 @@ async def media_diagnose(
     limit = max(1_000_000, min(int(payload.limit), 200_000_000))
     budget = max(20.0, min(float(payload.budget), 180.0))
     extract_only = payload.mode != "download"
+    clients = None
+    if payload.clients:
+        clients = [
+            name.strip() for name in payload.clients[:8]
+            if name.strip().replace("_", "").isalnum()
+        ] or None
     path, error = await asyncio.to_thread(
         cog._ytdlp_download, payload.url, limit, payload.source, budget, True,
-        extract_only,
+        extract_only, clients,
     )
     if path:
         try:
