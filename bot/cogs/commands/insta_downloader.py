@@ -71,6 +71,55 @@ def _browser_user_agent():
     ).strip()
 
 
+_NODE_RUNTIME = None
+
+
+def _node_runtime():
+    """Return yt-dlp's ``js_runtimes`` for Node, using an absolute path.
+
+    YouTube hides every real format from a signed-in request unless yt-dlp can
+    run its JavaScript challenge solver. Merely having Node installed is not
+    enough: yt-dlp shells out to it, so the path has to be discoverable from the
+    bot process (and valid), or cookies produce storyboards only.
+    """
+    global _NODE_RUNTIME
+    if _NODE_RUNTIME is not None:
+        return _NODE_RUNTIME
+
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        for candidate in ("/usr/local/bin/node", "/usr/bin/node"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                node = candidate
+                break
+
+    config = {}
+    if node:
+        try:
+            version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True, timeout=8,
+            ).stdout.strip()
+        except Exception as error:
+            print(
+                f"[InstaDL] yt-dlp JS runtime node failed to run: "
+                f"{type(error).__name__}"
+            )
+            node = None
+        else:
+            config = {"node": {"path": node}}
+            print(f"[InstaDL] yt-dlp JS runtime: node={node} version={version}")
+    if not config:
+        print(
+            "[InstaDL] yt-dlp JS runtime: node unavailable; signed-in "
+            "downloads may only expose storyboards"
+        )
+    _NODE_RUNTIME = config
+    return config
+
+
 # Instagram downloads are bounded per route so a single rate-limited fallback
 # cannot hold the "Downloading…" status open for minutes. YouTube keeps its
 # longer budget because yt-dlp may need to mint a fresh PoToken.
@@ -490,10 +539,10 @@ class InstaDownloader(commands.Cog):
             "concurrent_fragment_downloads": 4,
             "geo_bypass": True,
             # Node ships with the production image. yt-dlp only enables Deno
-            # by default, and YouTube's web/mweb clients need the JavaScript
-            # challenge solver for n-sig/sig. Without an explicit runtime,
-            # yt-dlp warns and may miss or fail every adaptive format.
-            "js_runtimes": {"node": {}},
+            # by default, and YouTube's clients need the JavaScript challenge
+            # solver for n-sig/sig. Use an absolute path so the bot process
+            # does not depend on its inherited PATH.
+            "js_runtimes": _node_runtime(),
             "http_headers": {
                 "User-Agent": _browser_user_agent(),
                 "Accept-Language": "en-US,en;q=0.9",
@@ -553,38 +602,41 @@ class InstaDownloader(commands.Cog):
                 or "http://127.0.0.1:8081"
             ).strip().rstrip("/")
 
-            for label, egress in egresses:
-                youtube_base = {
+            def youtube_options(egress, clients, cookiefile=None):
+                options = {
                     **base,
                     **egress,
                     "format": youtube_format,
                     "format_sort": format_sort,
                     "merge_output_format": "mp4",
                     "max_filesize": max_size,
-                }
-                pot_options = {
-                    **youtube_base,
                     "extractor_args": {
                         # The bgutil provider supplies the GVS/player PoTokens
                         # that YouTube now requires from datacenter IPs.
-                        "youtube": {
-                            # Start from yt-dlp's maintained client set, then
-                            # add the embedded client that still works with
-                            # cookies. Explicitly forcing tv/web was what
-                            # produced "The page needs to be reloaded".
-                            "player_client": ["default", "web_embedded", "mweb"],
-                        },
+                        "youtube": {"player_client": clients},
                         "youtubepot-bgutilhttp": {
                             "base_url": [pot_server],
                         },
                     },
                 }
-                # The saved owner login is what lets YouTube serve a datacenter
-                # IP, so try it first. Anonymous runs second on the same egress
-                # so a stale login still cannot block the public path.
-                if cookie_file:
-                    add(f"{label}+cookies", {**pot_options, "cookiefile": cookie_file})
-                add(label, pot_options)
+                if cookiefile:
+                    options["cookiefile"] = cookiefile
+                return options
+
+            # A signed-in request needs Node's JS challenge solver or YouTube
+            # returns storyboards only. The saved login is tried first because
+            # it lets a datacenter IP through; the anonymous attempt uses the
+            # clients that still expose formats without a login.
+            cookie_clients = ["default", "web_embedded", "mweb"]
+            anon_clients = ["visionos", "android", "mweb"]
+            node_ready = bool(_node_runtime())
+            for label, egress in egresses:
+                if cookie_file and node_ready:
+                    add(
+                        f"{label}+cookies",
+                        youtube_options(egress, cookie_clients, cookie_file),
+                    )
+                add(label, youtube_options(egress, anon_clients))
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()

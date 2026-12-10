@@ -5,6 +5,9 @@ import os
 import time
 import json
 import logging
+import importlib.metadata
+import shutil
+import subprocess
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -22,6 +25,44 @@ if not logger.handlers:
     handler = logging.StreamHandler()
     handler.setFormatter(logging.Formatter('%(message)s'))
     logger.addHandler(handler)
+
+_RUNTIME_INFO = None
+
+
+def _runtime_info():
+    """Report the download stack Render is actually running.
+
+    Signed-in YouTube downloads silently degrade to storyboards when yt-dlp
+    cannot run its JavaScript solver, so expose the exact yt-dlp/EJS/Node
+    versions instead of guessing from a build log.
+    """
+    global _RUNTIME_INFO
+    if _RUNTIME_INFO is not None:
+        return _RUNTIME_INFO
+
+    def package_version(name):
+        try:
+            return importlib.metadata.version(name)
+        except Exception:
+            return "missing"
+
+    node = shutil.which("node")
+    node_version = ""
+    if node:
+        try:
+            node_version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True, timeout=8,
+            ).stdout.strip()
+        except Exception as error:
+            node_version = f"error:{type(error).__name__}"
+
+    _RUNTIME_INFO = {
+        "ytdlp": package_version("yt-dlp"),
+        "ytdlp_ejs": package_version("yt-dlp-ejs"),
+        "node": f"{node} {node_version}".strip() if node else "missing",
+    }
+    return _RUNTIME_INFO
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -124,6 +165,7 @@ def create_app() -> FastAPI:
                 ),
             },
             "runtime": {
+                **_runtime_info(),
                 # Render exposes the deployed revision. Showing it here makes
                 # it obvious whether a restart picked up the latest push.
                 "commit": (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12],
