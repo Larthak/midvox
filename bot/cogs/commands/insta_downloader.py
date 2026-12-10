@@ -75,13 +75,15 @@ _JS_RUNTIME = None
 
 
 def _js_runtime():
-    """Return yt-dlp's ``js_runtimes`` using the cheapest usable runtime.
+    """Return yt-dlp's ``js_runtimes`` for Node, using an absolute path.
 
     YouTube hides every real format from a signed-in request unless yt-dlp can
-    run its JavaScript challenge solver. Node works, but its GC cannot finish
-    the challenge inside the ~128 MB a 512 MB instance can spare: it aborts,
-    and yt-dlp falls back to storyboard-only results. QuickJS-ng solves the
-    same challenge in a few megabytes, so prefer it and keep Node as fallback.
+    run its JavaScript challenge solver, and that solver needs roughly 250 MB
+    (measured: Node aborts against the 128 MB cap, QuickJS peaks around 257 MB).
+    A 512 MB instance cannot host it next to the bot, so signed-in YouTube
+    attempts are skipped there and the anonymous route is used instead. This
+    helper still resolves Node for larger instances and for anonymous clients
+    that may need it.
     """
     global _JS_RUNTIME
     if _JS_RUNTIME is not None:
@@ -90,55 +92,35 @@ def _js_runtime():
     import shutil
     import subprocess
 
-    def resolve(name, extra_paths):
-        found = shutil.which(name)
-        if found:
-            return found
-        for candidate in extra_paths:
+    node = shutil.which("node")
+    if not node:
+        for candidate in ("/usr/local/bin/node", "/usr/bin/node"):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-        return None
-
-    def version_of(binary, flag):
-        try:
-            result = subprocess.run(
-                [binary, flag], capture_output=True, text=True, timeout=8,
-            )
-        except Exception as error:
-            print(
-                f"[InstaDL] yt-dlp JS runtime {os.path.basename(binary)} "
-                f"failed to run: {type(error).__name__}"
-            )
-            return ""
-        output = (result.stdout or "") + (result.stderr or "")
-        return output.strip().splitlines()[0] if output.strip() else ""
+                node = candidate
+                break
 
     config = {}
-    qjs = resolve("qjs", ("/usr/local/bin/qjs", "/usr/bin/qjs"))
-    if qjs:
-        version = version_of(qjs, "--version")
-        if version:
-            config = {"quickjs": {"path": qjs}}
-            print(f"[InstaDL] yt-dlp JS runtime: quickjs={qjs} version={version}")
-    if not config:
-        node = resolve("node", ("/usr/local/bin/node", "/usr/bin/node"))
-        if node:
-            version = version_of(node, "--version")
-            if version:
-                config = {"node": {"path": node}}
-                print(f"[InstaDL] yt-dlp JS runtime: node={node} version={version}")
+    if node:
+        try:
+            version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True, timeout=8,
+            ).stdout.strip()
+        except Exception as error:
+            print(
+                f"[InstaDL] yt-dlp JS runtime node failed to run: "
+                f"{type(error).__name__}"
+            )
+            node = None
+        else:
+            config = {"node": {"path": node}}
+            print(f"[InstaDL] yt-dlp JS runtime: node={node} version={version}")
     if not config:
         print(
-            "[InstaDL] yt-dlp JS runtime unavailable; signed-in downloads "
-            "may only expose storyboards"
+            "[InstaDL] yt-dlp JS runtime: node unavailable; signed-in "
+            "downloads may only expose storyboards"
         )
     _JS_RUNTIME = config
     return config
-
-
-def _solver_fits_small_instance():
-    """True when the configured JS runtime is small enough for 512 MB."""
-    return "quickjs" in _js_runtime()
 
 
 # Instagram downloads are bounded per route so a single rate-limited fallback
@@ -602,20 +584,16 @@ class InstaDownloader(commands.Cog):
 
         if source == "youtube":
             # A signed-in YouTube request needs yt-dlp's JavaScript challenge
-            # solver. Node cannot finish the challenge within this instance's
-            # memory headroom (it aborts and every format collapses to
-            # storyboards after ~1 minute of GC thrashing), so only use the
-            # login when the solver is the small QuickJS runtime, or when the
-            # operator forces it. Set YTDLP_YOUTUBE_COOKIES=1 to override.
+            # solver, which needs roughly 250 MB. A 512 MB instance cannot host
+            # it next to the bot, and a larger Node heap made the container get
+            # OOM-killed, so skip the login there and use the anonymous route
+            # (direct is bot-checked, WARP serves formats). Set
+            # YTDLP_YOUTUBE_COOKIES=1 to force it on a bigger instance.
             if use_cookies is None:
-                use_cookies = (
-                    not low_memory
-                    or _solver_fits_small_instance()
-                    or _env_flag("YTDLP_YOUTUBE_COOKIES")
-                )
+                use_cookies = not low_memory or _env_flag("YTDLP_YOUTUBE_COOKIES")
                 if low_memory and not use_cookies:
                     print(
-                        "[InstaDL] YouTube cookies disabled: the Node challenge "
+                        "[InstaDL] YouTube cookies disabled: the JS challenge "
                         "solver exceeds this instance's memory headroom"
                     )
             cookie_file = youtube_cookie_file() if use_cookies else None

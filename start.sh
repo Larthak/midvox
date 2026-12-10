@@ -212,12 +212,22 @@ fi
 setup_warp() {
   local warp_dir="/tmp/midvox-warp"
   local proxy_port="33211"
+  local attempt
   mkdir -p "$warp_dir" || return 1
 
   (
     cd "$warp_dir" || exit 1
     if [ ! -s wgcf-profile.conf ]; then
-      wgcf register --accept-tos || exit 1
+      # Registration is rate limited and sometimes returns a transient error,
+      # and a missing profile used to disable the only working egress for the
+      # rest of the boot.
+      for attempt in 1 2 3; do
+        if wgcf register --accept-tos; then
+          break
+        fi
+        echo "WARP registration attempt $attempt failed; retrying." >&2
+        sleep $((attempt * 4))
+      done
       wgcf generate || exit 1
     fi
 
@@ -232,10 +242,10 @@ EOF
   ) > "$warp_dir/wireproxy.log" 2>&1 &
   WARP_PID=$!
 
-  for i in $(seq 1 12); do
+  for i in $(seq 1 30); do
     if python -c "import urllib.request; proxy='http://127.0.0.1:$proxy_port'; opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https': proxy})); trace=opener.open('https://www.cloudflare.com/cdn-cgi/trace', timeout=8).read(); assert b'warp=on' in trace or b'warp=plus' in trace" >/dev/null 2>&1; then
       export COBALT_PROXY_URL="http://127.0.0.1:$proxy_port"
-      echo "WARP egress ready for Cobalt on 127.0.0.1:$proxy_port."
+      echo "WARP egress ready for downloads on 127.0.0.1:$proxy_port."
       return 0
     fi
     if ! kill -0 "$WARP_PID" 2>/dev/null; then
@@ -244,8 +254,10 @@ EOF
     sleep 1
   done
 
-  echo "WARNING: WARP egress failed; Cobalt will use Railway's direct IP." >&2
+  echo "WARNING: WARP egress failed; downloads will use the direct IP." >&2
   tail -n 20 "$warp_dir/wireproxy.log" 2>/dev/null || true
+  kill "$WARP_PID" 2>/dev/null || true
+  WARP_PID=""
   unset COBALT_PROXY_URL
   return 1
 }
@@ -259,7 +271,9 @@ if [ "$LOGIN_ONLY" = "1" ]; then
   unset COBALT_PROXY_URL
   echo "Login-only mode: the login browser uses the host's direct egress."
 elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
-  setup_warp || true
+  # One retry: a transient registration or tunnel failure must not leave the
+  # bot with only an egress YouTube bot-checks.
+  setup_warp || setup_warp || true
 else
   unset COBALT_PROXY_URL
   echo "Downloads use the host's direct IP (set YTDLP_PROXY for a better egress)."

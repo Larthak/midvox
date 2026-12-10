@@ -71,21 +71,6 @@ FROM ghcr.io/jim60105/bgutil-pot:v0.8.1 AS youtube_session
 # deployment to one service while retaining Cobalt's own processing runtime.
 FROM ghcr.io/imputnet/cobalt:11.7.1 AS cobalt
 
-# yt-dlp needs a JavaScript runtime to solve YouTube's player challenge, and a
-# signed-in request is unusable without one. Node works but its heap needs more
-# than a 512 MB instance can spare (it aborts mid-challenge, after which YouTube
-# serves storyboards only). QuickJS-ng solves the same challenge in a few
-# megabytes, so ship its static binary and prefer it over Node.
-FROM debian:bookworm-slim AS js_runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL --retry 3 --retry-delay 5 \
-         -o /usr/local/bin/qjs \
-         https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-linux-x86_64 \
-    && chmod 0755 /usr/local/bin/qjs \
-    && /usr/local/bin/qjs --version
-
 # Build and prune the dashboard outside the production image. The runtime only
 # needs Node itself plus the compiled application and production dependencies.
 FROM node:24-bookworm-slim AS dashboard_builder
@@ -106,7 +91,6 @@ FROM python:3.12-slim-bookworm
 # Python runs the bot, Node serves the dashboard, and the bundled Cobalt
 # runtime handles YouTube Shorts inside the same container.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
-COPY --from=js_runtime /usr/local/bin/qjs /usr/local/bin/qjs
 COPY --from=warp_tools /usr/local/bin/wgcf /usr/local/bin/wgcf
 COPY --from=warp_tools /usr/local/bin/wireproxy /usr/local/bin/wireproxy
 COPY --from=discord_desktop /opt/Discord /opt/Discord
