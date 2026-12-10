@@ -85,6 +85,7 @@ export async function POST(req: NextRequest) {
   };
   if (typeof body.limit === "number") request.limit = body.limit;
   if (typeof body.budget === "number") request.budget = body.budget;
+  request.mode = body.mode === "download" ? "download" : "extract";
 
   try {
     const response = await fetch(`${API_URL}/admin/media-diagnose`, {

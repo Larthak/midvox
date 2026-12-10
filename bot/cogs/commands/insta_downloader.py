@@ -499,7 +499,10 @@ class InstaDownloader(commands.Cog):
             print(f"[InstaDL] hosted download failed: {type(error).__name__}")
             return None
 
-    def _ytdlp_download(self, url, upload_limit, source, budget=None, debug=False):
+    def _ytdlp_download(
+        self, url, upload_limit, source, budget=None, debug=False,
+        extract_only=False,
+    ):
         """Download with yt-dlp, using owner cookies when they are worth trying."""
         try:
             import yt_dlp
@@ -625,18 +628,33 @@ class InstaDownloader(commands.Cog):
 
             # A signed-in request needs Node's JS challenge solver or YouTube
             # returns storyboards only. The saved login is tried first because
-            # it lets a datacenter IP through; the anonymous attempt uses the
-            # clients that still expose formats without a login.
+            # it lets a datacenter IP through. On a datacenter IP the direct
+            # route answers anonymous requests with "Sign in to confirm you're
+            # not a bot", so the WARP exit is the first anonymous attempt; the
+            # direct route and any configured proxies stay as fallbacks.
             cookie_clients = ["default", "web_embedded", "mweb"]
             anon_clients = ["visionos", "android", "mweb"]
             node_ready = bool(_node_runtime())
-            for label, egress in egresses:
-                if cookie_file and node_ready:
-                    add(
-                        f"{label}+cookies",
-                        youtube_options(egress, cookie_clients, cookie_file),
-                    )
-                add(label, youtube_options(egress, anon_clients))
+            direct_egress = next(
+                (egress for name, egress in egresses if name == "direct"), {},
+            )
+            warp_egress = next(
+                (egress for name, egress in egresses if name == "warp"), None,
+            )
+            proxy_egresses = [
+                (name, egress) for name, egress in egresses
+                if name.startswith("proxy")
+            ]
+            if cookie_file and node_ready:
+                add(
+                    "direct+cookies",
+                    youtube_options(direct_egress, cookie_clients, cookie_file),
+                )
+            if warp_egress is not None:
+                add("warp", youtube_options(warp_egress, anon_clients))
+            add("direct", youtube_options(direct_egress, anon_clients))
+            for name, egress in proxy_egresses:
+                add(name, youtube_options(egress, anon_clients))
         else:
             cookie_file = instagram_cookie_file()
             username, password = instagram_credentials()
@@ -694,17 +712,18 @@ class InstaDownloader(commands.Cog):
             if family in blocked_egress:
                 continue
             last_label = label
+            started = time.monotonic()
             if time.monotonic() >= deadline:
                 if last_error is None:
                     last_error = (
                         f"yt-dlp exceeded the {int(attempt_seconds)}s download budget"
                     )
                 break
+            captured = []
             if debug:
                 # yt-dlp's warnings explain why a client was skipped (missing
                 # JS runtime, EJS version mismatch, PoToken failure). Keep only
                 # the interesting lines so the probe response stays small.
-                captured = []
 
                 class _AttemptLogger:
                     def debug(self, message):
@@ -741,6 +760,31 @@ class InstaDownloader(commands.Cog):
                 }
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
+                    if extract_only:
+                        # A format listing is enough to tell whether a route
+                        # can serve this video, and it costs seconds instead of
+                        # a full download. Keep going so every route is shown.
+                        info = ydl.extract_info(url, download=False) or {}
+                        formats = info.get("formats") or []
+                        video = [
+                            item for item in formats
+                            if item.get("vcodec") not in (None, "none")
+                            and item.get("height")
+                        ]
+                        heights = sorted(
+                            {item.get("height") for item in video}, reverse=True,
+                        )
+                        attempt_log.append(
+                            f"{label} ({time.monotonic() - started:.0f}s): "
+                            f"formats={len(formats)} video={len(video)} "
+                            f"selected={info.get('format_id')} "
+                            f"heights={heights[:5]}"
+                        )
+                        if debug and captured:
+                            attempt_log.extend(
+                                f"{label} log: {line}" for line in captured
+                            )
+                        continue
                     if source == "youtube":
                         path = download_youtube_video(
                             ydl, url, upload_limit, compress=not low_memory
@@ -763,14 +807,18 @@ class InstaDownloader(commands.Cog):
                 )
                 if last_error is None:
                     last_error = note
-                attempt_log.append(f"{label}: {note}")
+                attempt_log.append(
+                    f"{label} ({time.monotonic() - started:.0f}s): {note}"
+                )
                 if debug and captured:
                     attempt_log.extend(
                         f"{label} log: {line}" for line in captured
                     )
             except Exception as error:
                 last_error = error
-                attempt_log.append(f"{label}: {error}")
+                attempt_log.append(
+                    f"{label} ({time.monotonic() - started:.0f}s): {error}"
+                )
                 if debug and captured:
                     attempt_log.extend(
                         f"{label} log: {line}" for line in captured

@@ -137,6 +137,7 @@ class MediaDiagnoseRequest(BaseModel):
     source: str = "youtube"
     limit: int = 51380224
     budget: float = 120
+    mode: str = "extract"
 
 
 _ALLOWED_MEDIA_HOSTS = (
@@ -171,8 +172,10 @@ async def media_diagnose(
 
     limit = max(1_000_000, min(int(payload.limit), 200_000_000))
     budget = max(20.0, min(float(payload.budget), 180.0))
+    extract_only = payload.mode != "download"
     path, error = await asyncio.to_thread(
         cog._ytdlp_download, payload.url, limit, payload.source, budget, True,
+        extract_only,
     )
     if path:
         try:
@@ -193,6 +196,7 @@ async def media_diagnose(
         js_runtime = f"error:{type(error).__name__}"
     return {
         "ok": bool(path),
+        "mode": payload.mode,
         "error": error,
         "yt_dlp": version,
         "js_runtime": js_runtime,
