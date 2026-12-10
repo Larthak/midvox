@@ -172,7 +172,7 @@ async def media_diagnose(
     limit = max(1_000_000, min(int(payload.limit), 200_000_000))
     budget = max(20.0, min(float(payload.budget), 180.0))
     path, error = await asyncio.to_thread(
-        cog._ytdlp_download, payload.url, limit, payload.source, budget,
+        cog._ytdlp_download, payload.url, limit, payload.source, budget, True,
     )
     if path:
         try:
@@ -186,10 +186,16 @@ async def media_diagnose(
         )
     except Exception:
         version = "missing"
+    try:
+        from cogs.commands.insta_downloader import _node_runtime
+        js_runtime = _node_runtime()
+    except Exception as error:
+        js_runtime = f"error:{type(error).__name__}"
     return {
         "ok": bool(path),
         "error": error,
         "yt_dlp": version,
+        "js_runtime": js_runtime,
         "attempts": list(getattr(cog, "_last_attempt_log", [])),
     }
 

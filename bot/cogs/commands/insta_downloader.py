@@ -499,7 +499,7 @@ class InstaDownloader(commands.Cog):
             print(f"[InstaDL] hosted download failed: {type(error).__name__}")
             return None
 
-    def _ytdlp_download(self, url, upload_limit, source, budget=None):
+    def _ytdlp_download(self, url, upload_limit, source, budget=None, debug=False):
         """Download with yt-dlp, using owner cookies when they are worth trying."""
         try:
             import yt_dlp
@@ -700,6 +700,45 @@ class InstaDownloader(commands.Cog):
                         f"yt-dlp exceeded the {int(attempt_seconds)}s download budget"
                     )
                 break
+            if debug:
+                # yt-dlp's warnings explain why a client was skipped (missing
+                # JS runtime, EJS version mismatch, PoToken failure). Keep only
+                # the interesting lines so the probe response stays small.
+                captured = []
+
+                class _AttemptLogger:
+                    def debug(self, message):
+                        text = str(message).strip()
+                        if text.startswith("[debug]"):
+                            return
+                        self._keep(text)
+
+                    def info(self, message):
+                        self._keep(str(message).strip())
+
+                    def warning(self, message):
+                        self._keep("WARNING " + str(message).strip())
+
+                    def error(self, message):
+                        self._keep("ERROR " + str(message).strip())
+
+                    def _keep(self, text):
+                        lowered = text.lower()
+                        if not text or len(captured) >= 40:
+                            return
+                        if any(marker in lowered for marker in (
+                            "ejs", "javascript", "runtime", "node", "pot",
+                            "nsig", "n-sig", "signature", "challenge",
+                            "skipping", "unable", "failed", "unsupported",
+                        )):
+                            captured.append(text[:300])
+
+                options = {
+                    **options,
+                    "quiet": False,
+                    "no_warnings": False,
+                    "logger": _AttemptLogger(),
+                }
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
                     if source == "youtube":
@@ -725,9 +764,17 @@ class InstaDownloader(commands.Cog):
                 if last_error is None:
                     last_error = note
                 attempt_log.append(f"{label}: {note}")
+                if debug and captured:
+                    attempt_log.extend(
+                        f"{label} log: {line}" for line in captured
+                    )
             except Exception as error:
                 last_error = error
                 attempt_log.append(f"{label}: {error}")
+                if debug and captured:
+                    attempt_log.extend(
+                        f"{label} log: {line}" for line in captured
+                    )
                 print(f"[InstaDL] yt-dlp attempt failed via {label} for {url}: {error}")
                 lowered = str(error).lower()
                 if any(marker in lowered for marker in auth_markers + transport_markers):
