@@ -608,9 +608,13 @@ class InstaDownloader(commands.Cog):
                 if low_memory
                 else ["res", "fps", "vcodec:h264", "vcodec:vp9", "vcodec:av01"]
             )
+            # Prefer the 720p H.264/AAC DASH pair; format_sort already prefers
+            # ~720p, and max_filesize drops renditions that cannot fit the
+            # upload budget, so a missing or oversized 720p stream falls back to
+            # the pre-muxed MP4 instead of failing.
             youtube_format = (
-                "b[ext=mp4]/"
                 "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/"
+                "b[ext=mp4]/"
                 "bv*+ba/b"
             )
             max_size = upload_limit if low_memory else source_cap(upload_limit)
