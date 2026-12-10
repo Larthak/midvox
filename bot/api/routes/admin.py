@@ -139,6 +139,7 @@ class MediaDiagnoseRequest(BaseModel):
     budget: float = 120
     mode: str = "extract"
     clients: list[str] | None = None
+    cookies: bool | None = None
 
 
 _ALLOWED_MEDIA_HOSTS = (
@@ -182,7 +183,7 @@ async def media_diagnose(
         ] or None
     path, error = await asyncio.to_thread(
         cog._ytdlp_download, payload.url, limit, payload.source, budget, True,
-        extract_only, clients,
+        extract_only, clients, payload.cookies,
     )
     if path:
         try:

@@ -501,7 +501,7 @@ class InstaDownloader(commands.Cog):
 
     def _ytdlp_download(
         self, url, upload_limit, source, budget=None, debug=False,
-        extract_only=False, clients=None,
+        extract_only=False, clients=None, use_cookies=None,
     ):
         """Download with yt-dlp, using owner cookies when they are worth trying."""
         try:
@@ -580,7 +580,20 @@ class InstaDownloader(commands.Cog):
             egresses.append(("warp", {"proxy": warp_proxy}))
 
         if source == "youtube":
-            cookie_file = youtube_cookie_file()
+            # A signed-in YouTube request needs yt-dlp's JavaScript challenge
+            # solver, and Node needs far more heap than this 512 MB instance
+            # can spare: it aborts mid-challenge and every format collapses to
+            # storyboards, after ~1 minute of GC thrashing. On low-memory
+            # instances skip the login and use the anonymous WARP route that
+            # actually serves formats. Set YTDLP_YOUTUBE_COOKIES=1 to override.
+            if use_cookies is None:
+                use_cookies = not low_memory or _env_flag("YTDLP_YOUTUBE_COOKIES")
+                if low_memory and not use_cookies:
+                    print(
+                        "[InstaDL] YouTube cookies disabled: the Node challenge "
+                        "solver exceeds this instance's memory headroom"
+                    )
+            cookie_file = youtube_cookie_file() if use_cookies else None
 
             # Portrait Shorts report height as the long edge (1080x1920 =>
             # height 1920), so a numeric height cap removes every format and

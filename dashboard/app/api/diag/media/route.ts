@@ -86,6 +86,7 @@ export async function POST(req: NextRequest) {
   if (typeof body.limit === "number") request.limit = body.limit;
   if (typeof body.budget === "number") request.budget = body.budget;
   request.mode = body.mode === "download" ? "download" : "extract";
+  if (typeof body.cookies === "boolean") request.cookies = body.cookies;
   if (Array.isArray(body.clients)) {
     request.clients = body.clients
       .filter((name): name is string => typeof name === "string")
