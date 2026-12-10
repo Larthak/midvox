@@ -107,6 +107,39 @@ def _memory_info():
     return info
 
 
+def _warp_status():
+    """Return the WARP setup outcome and the largest processes in the container."""
+    info = {}
+    try:
+        status = open("/tmp/midvox-warp-status.txt", encoding="utf-8").read()
+        info["warp_status"] = status.strip()[-500:]
+    except Exception:
+        info["warp_status"] = "unknown"
+    processes = []
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                name = open(f"/proc/{pid}/comm", encoding="utf-8").read().strip()
+                rss = 0
+                for line in open(f"/proc/{pid}/status", encoding="utf-8"):
+                    if line.startswith("VmRSS:"):
+                        rss = int(line.split()[1]) // 1024
+                        break
+                if rss:
+                    processes.append((rss, name))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    processes.sort(reverse=True)
+    info["top_processes"] = [
+        f"{name}:{rss}MB" for rss, name in processes[:6]
+    ]
+    return info
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Setup: Nothing special needed for now
@@ -210,6 +243,7 @@ def create_app() -> FastAPI:
             "runtime": {
                 **_runtime_info(),
                 **_memory_info(),
+                **_warp_status(),
                 # Render exposes the deployed revision. Showing it here makes
                 # it obvious whether a restart picked up the latest push.
                 "commit": (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12],

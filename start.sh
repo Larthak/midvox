@@ -209,11 +209,18 @@ fi
 # WARP tunnel in the same container and expose it as an HTTP CONNECT proxy. It
 # is a fallback: yt-dlp and Cobalt try the host's direct IP first, because
 # WARP's shared, changing exit IP is slower and caused "Read timed out".
+WARP_STATUS_FILE=/tmp/midvox-warp-status.txt
+
+warp_note() {
+  echo "$*" >> "$WARP_STATUS_FILE"
+}
+
 setup_warp() {
   local warp_dir="/tmp/midvox-warp"
   local proxy_port="33211"
   local attempt
   mkdir -p "$warp_dir" || return 1
+  warp_note "setup_start"
 
   (
     cd "$warp_dir" || exit 1
@@ -223,12 +230,19 @@ setup_warp() {
       # rest of the boot.
       for attempt in 1 2 3; do
         if wgcf register --accept-tos; then
+          warp_note "register=ok attempt=$attempt"
           break
         fi
+        warp_note "register=retry attempt=$attempt"
         echo "WARP registration attempt $attempt failed; retrying." >&2
         sleep $((attempt * 4))
       done
-      wgcf generate || exit 1
+      if ! wgcf generate; then
+        warp_note "generate=failed"
+        exit 1
+      fi
+    else
+      warp_note "profile=reused"
     fi
 
     cat > wireproxy.conf <<EOF
@@ -241,19 +255,26 @@ EOF
     exec wireproxy -c wireproxy.conf
   ) > "$warp_dir/wireproxy.log" 2>&1 &
   WARP_PID=$!
+  warp_note "wireproxy_started pid=$WARP_PID"
 
   for i in $(seq 1 30); do
     if python -c "import urllib.request; proxy='http://127.0.0.1:$proxy_port'; opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https': proxy})); trace=opener.open('https://www.cloudflare.com/cdn-cgi/trace', timeout=8).read(); assert b'warp=on' in trace or b'warp=plus' in trace" >/dev/null 2>&1; then
       export COBALT_PROXY_URL="http://127.0.0.1:$proxy_port"
+      warp_note "ready proxy_port=$proxy_port after=${i}s"
       echo "WARP egress ready for downloads on 127.0.0.1:$proxy_port."
       return 0
     fi
     if ! kill -0 "$WARP_PID" 2>/dev/null; then
+      warp_note "wireproxy_exited"
       break
     fi
     sleep 1
   done
 
+  warp_note "failed after=${i}s"
+  while IFS= read -r line; do
+    warp_note "log: ${line:0:160}"
+  done < <(tail -n 5 "$warp_dir/wireproxy.log" 2>/dev/null)
   echo "WARNING: WARP egress failed; downloads will use the direct IP." >&2
   tail -n 20 "$warp_dir/wireproxy.log" 2>/dev/null || true
   kill "$WARP_PID" 2>/dev/null || true
@@ -269,13 +290,18 @@ EOF
 # "Read timed out" downloads.
 if [ "$LOGIN_ONLY" = "1" ]; then
   unset COBALT_PROXY_URL
+  : > "$WARP_STATUS_FILE"
+  warp_note "login_only"
   echo "Login-only mode: the login browser uses the host's direct egress."
 elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
+  : > "$WARP_STATUS_FILE"
   # One retry: a transient registration or tunnel failure must not leave the
   # bot with only an egress YouTube bot-checks.
   setup_warp || setup_warp || true
 else
   unset COBALT_PROXY_URL
+  : > "$WARP_STATUS_FILE"
+  warp_note "disabled"
   echo "Downloads use the host's direct IP (set YTDLP_PROXY for a better egress)."
 fi
 
