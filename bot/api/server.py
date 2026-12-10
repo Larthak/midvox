@@ -64,6 +64,33 @@ def _runtime_info():
     return _RUNTIME_INFO
 
 
+def _memory_info():
+    """Report the bot's own RSS and the container's memory ceiling.
+
+    Signed-in YouTube downloads spawn a Node helper whose heap must stay under
+    the instance limit, so both numbers matter when tuning NODE_OPTIONS.
+    """
+    info = {}
+    try:
+        for line in open("/proc/self/status", encoding="utf-8"):
+            if line.startswith("VmRSS:"):
+                info["bot_rss_mb"] = int(line.split()[1]) // 1024
+                break
+    except Exception:
+        pass
+    for name, path in (
+        ("container_used_mb", "/sys/fs/cgroup/memory.current"),
+        ("container_limit_mb", "/sys/fs/cgroup/memory.max"),
+    ):
+        try:
+            raw = open(path, encoding="utf-8").read().strip()
+            if raw and raw != "max":
+                info[name] = int(raw) // (1024 * 1024)
+        except Exception:
+            pass
+    return info
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Setup: Nothing special needed for now
@@ -166,6 +193,7 @@ def create_app() -> FastAPI:
             },
             "runtime": {
                 **_runtime_info(),
+                **_memory_info(),
                 # Render exposes the deployed revision. Showing it here makes
                 # it obvious whether a restart picked up the latest push.
                 "commit": (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12],
