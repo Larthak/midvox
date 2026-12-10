@@ -88,6 +88,22 @@ def _memory_info():
                 info[name] = int(raw) // (1024 * 1024)
         except Exception:
             pass
+    # memory.current includes reclaimable page cache; pages that actually
+    # pressure the limit are the "anon" counters.
+    try:
+        for line in open("/sys/fs/cgroup/memory.stat", encoding="utf-8"):
+            if line.startswith("anon "):
+                info["container_anon_mb"] = int(line.split()[1]) // (1024 * 1024)
+                break
+    except Exception:
+        pass
+    try:
+        for line in open("/sys/fs/cgroup/memory.events", encoding="utf-8"):
+            if line.startswith("oom_kill "):
+                info["container_oom_kills"] = int(line.split()[1])
+                break
+    except Exception:
+        pass
     return info
 
 

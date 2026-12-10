@@ -123,10 +123,11 @@ if [ "$LOW_MEMORY" = "1" ]; then
   export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
   # Cap the Node runtime that yt-dlp spawns for YouTube's JS challenges. The
   # dashboard and Cobalt set their own NODE_OPTIONS inline, so this only
-  # bounds the transient yt-dlp helper. 128 MB aborted the challenge solver
-  # (node exited with SIGABRT after GC thrashing), which made every signed-in
-  # YouTube request degrade to storyboards, so leave room for the solver.
-  export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=256}"
+  # bounds the transient yt-dlp helper. Keep it small: the 512 MB instance has
+  # roughly 120 MB of headroom, and a larger cap let node grow until the whole
+  # container was OOM-killed. The number of clients in one attempt matters
+  # more than the cap, so cookie attempts use a single client.
+  export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=128}"
   export DASHBOARD_NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=96}"
   echo "Low-memory mode: local Cobalt is off, the heavy Discord desktop client is off, and compression is bounded to 480p/360p."
 fi
