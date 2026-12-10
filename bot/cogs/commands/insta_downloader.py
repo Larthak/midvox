@@ -633,6 +633,7 @@ class InstaDownloader(commands.Cog):
                     "format_sort": format_sort,
                     "merge_output_format": "mp4",
                     "max_filesize": max_size,
+                    "js_runtimes": js_config,
                     "extractor_args": {
                         # The bgutil provider supplies the GVS/player PoTokens
                         # that YouTube now requires from datacenter IPs.
@@ -655,6 +656,13 @@ class InstaDownloader(commands.Cog):
             cookie_clients = list(clients) if clients else ["web_safari"]
             anon_clients = list(clients) if clients else ["visionos", "android", "mweb"]
             node_ready = bool(_js_runtime())
+            # Node cannot finish the challenge in this instance (it aborts
+            # against the heap cap after ~25s), and yt-dlp then continues with
+            # the same anonymous clients anyway. Skip the solver when no login
+            # is used so a download does not pay that dead time first.
+            js_config = _js_runtime()
+            if low_memory and cookie_file is None:
+                js_config = {}
             direct_egress = next(
                 (egress for name, egress in egresses if name == "direct"), {},
             )
