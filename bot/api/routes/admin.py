@@ -198,8 +198,8 @@ async def media_diagnose(
     except Exception:
         version = "missing"
     try:
-        from cogs.commands.insta_downloader import _node_runtime
-        js_runtime = _node_runtime()
+        from cogs.commands.insta_downloader import _js_runtime
+        js_runtime = _js_runtime()
     except Exception as error:
         js_runtime = f"error:{type(error).__name__}"
     return {

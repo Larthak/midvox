@@ -71,53 +71,74 @@ def _browser_user_agent():
     ).strip()
 
 
-_NODE_RUNTIME = None
+_JS_RUNTIME = None
 
 
-def _node_runtime():
-    """Return yt-dlp's ``js_runtimes`` for Node, using an absolute path.
+def _js_runtime():
+    """Return yt-dlp's ``js_runtimes`` using the cheapest usable runtime.
 
     YouTube hides every real format from a signed-in request unless yt-dlp can
-    run its JavaScript challenge solver. Merely having Node installed is not
-    enough: yt-dlp shells out to it, so the path has to be discoverable from the
-    bot process (and valid), or cookies produce storyboards only.
+    run its JavaScript challenge solver. Node works, but its GC cannot finish
+    the challenge inside the ~128 MB a 512 MB instance can spare: it aborts,
+    and yt-dlp falls back to storyboard-only results. QuickJS-ng solves the
+    same challenge in a few megabytes, so prefer it and keep Node as fallback.
     """
-    global _NODE_RUNTIME
-    if _NODE_RUNTIME is not None:
-        return _NODE_RUNTIME
+    global _JS_RUNTIME
+    if _JS_RUNTIME is not None:
+        return _JS_RUNTIME
 
     import shutil
     import subprocess
 
-    node = shutil.which("node")
-    if not node:
-        for candidate in ("/usr/local/bin/node", "/usr/bin/node"):
+    def resolve(name, extra_paths):
+        found = shutil.which(name)
+        if found:
+            return found
+        for candidate in extra_paths:
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                node = candidate
-                break
+                return candidate
+        return None
 
-    config = {}
-    if node:
+    def version_of(binary, flag):
         try:
-            version = subprocess.run(
-                [node, "--version"], capture_output=True, text=True, timeout=8,
-            ).stdout.strip()
+            result = subprocess.run(
+                [binary, flag], capture_output=True, text=True, timeout=8,
+            )
         except Exception as error:
             print(
-                f"[InstaDL] yt-dlp JS runtime node failed to run: "
-                f"{type(error).__name__}"
+                f"[InstaDL] yt-dlp JS runtime {os.path.basename(binary)} "
+                f"failed to run: {type(error).__name__}"
             )
-            node = None
-        else:
-            config = {"node": {"path": node}}
-            print(f"[InstaDL] yt-dlp JS runtime: node={node} version={version}")
+            return ""
+        output = (result.stdout or "") + (result.stderr or "")
+        return output.strip().splitlines()[0] if output.strip() else ""
+
+    config = {}
+    qjs = resolve("qjs", ("/usr/local/bin/qjs", "/usr/bin/qjs"))
+    if qjs:
+        version = version_of(qjs, "--version")
+        if version:
+            config = {"quickjs": {"path": qjs}}
+            print(f"[InstaDL] yt-dlp JS runtime: quickjs={qjs} version={version}")
+    if not config:
+        node = resolve("node", ("/usr/local/bin/node", "/usr/bin/node"))
+        if node:
+            version = version_of(node, "--version")
+            if version:
+                config = {"node": {"path": node}}
+                print(f"[InstaDL] yt-dlp JS runtime: node={node} version={version}")
     if not config:
         print(
-            "[InstaDL] yt-dlp JS runtime: node unavailable; signed-in "
-            "downloads may only expose storyboards"
+            "[InstaDL] yt-dlp JS runtime unavailable; signed-in downloads "
+            "may only expose storyboards"
         )
-    _NODE_RUNTIME = config
+    _JS_RUNTIME = config
     return config
+
+
+def _solver_fits_small_instance():
+    """True when the configured JS runtime is small enough for 512 MB."""
+    return "quickjs" in _js_runtime()
 
 
 # Instagram downloads are bounded per route so a single rate-limited fallback
@@ -545,7 +566,7 @@ class InstaDownloader(commands.Cog):
             # by default, and YouTube's clients need the JavaScript challenge
             # solver for n-sig/sig. Use an absolute path so the bot process
             # does not depend on its inherited PATH.
-            "js_runtimes": _node_runtime(),
+            "js_runtimes": _js_runtime(),
             "http_headers": {
                 "User-Agent": _browser_user_agent(),
                 "Accept-Language": "en-US,en;q=0.9",
@@ -581,13 +602,17 @@ class InstaDownloader(commands.Cog):
 
         if source == "youtube":
             # A signed-in YouTube request needs yt-dlp's JavaScript challenge
-            # solver, and Node needs far more heap than this 512 MB instance
-            # can spare: it aborts mid-challenge and every format collapses to
-            # storyboards, after ~1 minute of GC thrashing. On low-memory
-            # instances skip the login and use the anonymous WARP route that
-            # actually serves formats. Set YTDLP_YOUTUBE_COOKIES=1 to override.
+            # solver. Node cannot finish the challenge within this instance's
+            # memory headroom (it aborts and every format collapses to
+            # storyboards after ~1 minute of GC thrashing), so only use the
+            # login when the solver is the small QuickJS runtime, or when the
+            # operator forces it. Set YTDLP_YOUTUBE_COOKIES=1 to override.
             if use_cookies is None:
-                use_cookies = not low_memory or _env_flag("YTDLP_YOUTUBE_COOKIES")
+                use_cookies = (
+                    not low_memory
+                    or _solver_fits_small_instance()
+                    or _env_flag("YTDLP_YOUTUBE_COOKIES")
+                )
                 if low_memory and not use_cookies:
                     print(
                         "[InstaDL] YouTube cookies disabled: the Node challenge "
@@ -645,11 +670,9 @@ class InstaDownloader(commands.Cog):
             # route answers anonymous requests with "Sign in to confirm you're
             # not a bot", so the WARP exit is the first anonymous attempt; the
             # direct route and any configured proxies stay as fallbacks.
-            cookie_clients = list(clients) if clients else [
-                "default", "web_embedded", "mweb",
-            ]
+            cookie_clients = list(clients) if clients else ["web_safari"]
             anon_clients = list(clients) if clients else ["visionos", "android", "mweb"]
-            node_ready = bool(_node_runtime())
+            node_ready = bool(_js_runtime())
             direct_egress = next(
                 (egress for name, egress in egresses if name == "direct"), {},
             )

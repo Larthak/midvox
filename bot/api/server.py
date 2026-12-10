@@ -56,9 +56,24 @@ def _runtime_info():
         except Exception as error:
             node_version = f"error:{type(error).__name__}"
 
+    qjs = shutil.which("qjs") or "/usr/local/bin/qjs"
+    qjs_version = ""
+    if os.path.isfile(qjs):
+        try:
+            result = subprocess.run(
+                [qjs, "--version"], capture_output=True, text=True, timeout=8,
+            )
+            qjs_version = ((result.stdout or "") + (result.stderr or "")).split()[:1]
+            qjs_version = qjs_version[0] if qjs_version else ""
+        except Exception as error:
+            qjs_version = f"error:{type(error).__name__}"
+    else:
+        qjs = ""
+
     _RUNTIME_INFO = {
         "ytdlp": package_version("yt-dlp"),
         "ytdlp_ejs": package_version("yt-dlp-ejs"),
+        "qjs": f"{qjs} {qjs_version}".strip() if qjs else "missing",
         "node": f"{node} {node_version}".strip() if node else "missing",
     }
     return _RUNTIME_INFO

@@ -121,12 +121,10 @@ if [ "$LOW_MEMORY" = "1" ]; then
   # caller then reports "too large" instead of Render killing the bot.
   export MEDIA_COMPRESSION_MAX_CONTAINER_MB="${MEDIA_COMPRESSION_MAX_CONTAINER_MB:-380}"
   export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
-  # Cap the Node runtime that yt-dlp spawns for YouTube's JS challenges. The
-  # dashboard and Cobalt set their own NODE_OPTIONS inline, so this only
-  # bounds the transient yt-dlp helper. Keep it small: the 512 MB instance has
-  # roughly 120 MB of headroom, and a larger cap let node grow until the whole
-  # container was OOM-killed. The number of clients in one attempt matters
-  # more than the cap, so cookie attempts use a single client.
+  # Cap the Node runtime that yt-dlp can spawn for YouTube's JS challenges.
+  # yt-dlp prefers the bundled QuickJS binary, which needs megabytes rather
+  # than this cap; Node is only a fallback, and its challenge solver aborts
+  # inside this cap, so keep it bounded to protect the 512 MB instance.
   export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=128}"
   export DASHBOARD_NODE_OPTIONS="${DASHBOARD_NODE_OPTIONS:---max-old-space-size=96}"
   echo "Low-memory mode: local Cobalt is off, the heavy Discord desktop client is off, and compression is bounded to 480p/360p."
