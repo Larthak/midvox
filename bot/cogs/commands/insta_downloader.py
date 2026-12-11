@@ -12,8 +12,10 @@ from discord.ext import commands
 import aiosqlite
 import asyncio
 import os
+import socket
 import time
 import tempfile
+import urllib.parse
 from functools import partial
 from cobalt_client import CobaltClient
 from hosted_downloads import HostedDownloads
@@ -59,6 +61,50 @@ def _env_seconds(name, default):
 
 def _env_flag(name):
     return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_WARP_PROXY_FILE = "/tmp/midvox-warp-proxy.txt"
+
+
+def _warp_proxy_url():
+    """Return the live WARP proxy, or ``""`` when the tunnel is not usable.
+
+    ``start.sh`` supervises WARP and rewrites the state file when it recovers,
+    so the environment variable captured at boot can be stale. A one-second TCP
+    probe also stops a dead listener from costing a full yt-dlp socket timeout
+    on every download.
+    """
+    if _env_flag("YTDLP_DISABLE_WARP"):
+        return ""
+    candidates = []
+    try:
+        # The supervisor touches this file after every successful health check.
+        # A stale file means the supervisor itself is gone, so ignore it.
+        if time.time() - os.stat(_WARP_PROXY_FILE).st_mtime <= 90:
+            file_proxy = open(_WARP_PROXY_FILE, encoding="utf-8").read().strip()
+            if file_proxy:
+                candidates.append(file_proxy)
+    except OSError:
+        pass
+    env_proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
+    if env_proxy:
+        candidates.append(env_proxy)
+
+    for proxy in dict.fromkeys(candidates):
+        try:
+            parsed = urllib.parse.urlsplit(proxy)
+            host = parsed.hostname or ""
+            port = parsed.port or 80
+        except ValueError:
+            continue
+        if not host:
+            continue
+        try:
+            with socket.create_connection((host, port), timeout=1.0):
+                return proxy
+        except OSError:
+            continue
+    return ""
 
 
 def _browser_user_agent():
@@ -578,8 +624,8 @@ class InstaDownloader(commands.Cog):
             os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
         )):
             egresses.append((f"proxy{index + 1}", {"proxy": proxy}))
-        warp_proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
-        if warp_proxy and not _env_flag("YTDLP_DISABLE_WARP"):
+        warp_proxy = _warp_proxy_url()
+        if warp_proxy:
             egresses.append(("warp", {"proxy": warp_proxy}))
 
         if source == "youtube":
@@ -645,6 +691,15 @@ class InstaDownloader(commands.Cog):
                 }
                 if cookiefile:
                     options["cookiefile"] = cookiefile
+                if egress.get("proxy"):
+                    # WARP/HTTP proxies can keep a connection open after the
+                    # tunnel dies. Bound the retry chain so one dead route
+                    # cannot consume the whole download budget.
+                    options.update({
+                        "socket_timeout": 20,
+                        "retries": 2,
+                        "fragment_retries": 2,
+                    })
                 return options
 
             # A signed-in request needs Node's JS challenge solver or YouTube
@@ -1024,12 +1079,31 @@ class InstaDownloader(commands.Cog):
                     "this link again."
                 )
         elif ytdlp_needs_login:
-            # yt-dlp's error is more specific than Cobalt's generic fetch
-            # failure. Prefer it so the owner knows a session is required.
-            text = (
-                "The platform is asking the bot to sign in. Connect a "
-                "session in the dashboard and try the link again."
+            # A signed-in route only exists where the JS challenge solver fits.
+            # On this instance the anonymous WARP tunnel is the route, so a
+            # bot-check while it is down is not something the owner can fix by
+            # connecting a session.
+            cookies_usable = bool(youtube_cookie_file()) and (
+                not _env_flag("MIDVOX_LOW_MEMORY")
+                or _env_flag("YTDLP_YOUTUBE_COOKIES")
             )
+            if (
+                source == "youtube"
+                and not cookies_usable
+                and not _warp_proxy_url()
+            ):
+                text = (
+                    "YouTube is temporarily blocking the bot's connection. "
+                    "The download route recovers automatically — try this "
+                    "link again in about a minute."
+                )
+            else:
+                # yt-dlp's error is more specific than Cobalt's generic fetch
+                # failure. Prefer it so the owner knows a session is required.
+                text = (
+                    "The platform is asking the bot to sign in. Connect a "
+                    "session in the dashboard and try the link again."
+                )
         elif cobalt_error and cobalt_error.user_message:
             text = cobalt_error.user_message
         elif ytdlp_error:

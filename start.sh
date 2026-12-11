@@ -206,28 +206,192 @@ else
 fi
 
 # A datacenter egress is often challenged by YouTube. Run a userspace Cloudflare
-# WARP tunnel in the same container and expose it as an HTTP CONNECT proxy. It
-# is a fallback: yt-dlp and Cobalt try the host's direct IP first, because
-# WARP's shared, changing exit IP is slower and caused "Read timed out".
+# WARP tunnel in the same container and expose it as an HTTP CONNECT proxy. On
+# Render this is the only egress YouTube serves real formats to, so the tunnel is
+# supervised: start.sh restarts it when the health check fails and publishes the
+# live proxy in a file the bot can read after a mid-boot restart.
 WARP_STATUS_FILE=/tmp/midvox-warp-status.txt
+WARP_DIR=/tmp/midvox-warp
+WARP_PROXY_PORT=33211
+WARP_PROXY_FILE=/tmp/midvox-warp-proxy.txt
+WARP_PID_FILE=/tmp/midvox-warp/wireproxy.pid
+WARP_SUPERVISOR_PID=""
+# Cloudflare's public WARP endpoints. Pinning an IPv4 address avoids the IPv6
+# resolver path this container cannot reach; the supervisor rotates through them.
+WARP_ENDPOINTS="162.159.192.1:2408 162.159.193.1:2408 162.159.195.1:2408 162.159.204.1:2408"
 
 warp_note() {
-  echo "$*" >> "$WARP_STATUS_FILE"
+  echo "$(date -u +%H:%M:%S) $*" >> "$WARP_STATUS_FILE"
+}
+
+# A real request through the tunnel. A TCP connect is not enough: wireproxy
+# keeps listening while the WireGuard handshake is dead.
+warp_proxy_healthy() {
+  python - "$WARP_PROXY_PORT" <<'PY' >/dev/null 2>&1
+import sys
+import urllib.request
+
+port = sys.argv[1]
+proxy = "http://127.0.0.1:" + port
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+)
+try:
+    trace = opener.open(
+        "https://www.cloudflare.com/cdn-cgi/trace", timeout=6
+    ).read().decode("utf-8", "replace")
+except Exception:
+    sys.exit(1)
+sys.exit(0 if "warp=on" in trace or "warp=plus" in trace else 1)
+PY
+}
+
+# The WireGuard identity survives a Render restart in MongoDB, so a cold start
+# does not have to register again (registration is rate limited and replaces the
+# exit identity).
+warp_restore_profile() {
+  [ -n "${MONGO_URI:-}" ] || return 1
+  mkdir -p "$WARP_DIR" || return 1
+  python - "$WARP_DIR/wgcf-profile.conf" <<'PY' >/dev/null 2>&1
+import os
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+try:
+    from pymongo import MongoClient
+
+    client = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=3000)
+    name = (os.getenv("MONGO_DB_NAME") or "midvox").strip().strip('"').strip("'") or "midvox"
+    doc = client[name].warp_profiles.find_one({"_id": "default"}) or {}
+    profile = str(doc.get("profile") or "")
+    if "[Interface]" in profile and "PrivateKey" in profile:
+        target.write_text(profile, encoding="utf-8")
+    client.close()
+except Exception:
+    pass
+PY
+  [ -s "$WARP_DIR/wgcf-profile.conf" ]
+}
+
+warp_save_profile() {
+  [ -n "${MONGO_URI:-}" ] && [ -s "$WARP_DIR/wgcf-profile.conf" ] || return 1
+  python - "$WARP_DIR/wgcf-profile.conf" <<'PY' >/dev/null 2>&1
+import os
+import pathlib
+import sys
+
+profile = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+try:
+    from pymongo import MongoClient
+
+    client = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=3000)
+    name = (os.getenv("MONGO_DB_NAME") or "midvox").strip().strip('"').strip("'") or "midvox"
+    client[name].warp_profiles.update_one(
+        {"_id": "default"},
+        {"$set": {"profile": profile}},
+        upsert=True,
+    )
+    client.close()
+except Exception:
+    pass
+PY
+}
+
+warp_write_runtime_profile() {
+  local endpoint="$1"
+  python - "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/runtime-profile.conf" "$endpoint" <<'PY'
+import sys
+
+source, target, endpoint = sys.argv[1:4]
+lines = open(source, encoding="utf-8").read().splitlines()
+out = []
+seen_keepalive = False
+for line in lines:
+    key = line.split("=", 1)[0].strip().lower()
+    if key == "endpoint":
+        out.append("Endpoint = " + endpoint)
+    elif key == "dns":
+        # Render has no usable IPv6 route; an IPv6 resolver inside the tunnel
+        # fails every lookup while the handshake is still settling.
+        out.append("DNS = 1.1.1.1, 1.0.0.1")
+    else:
+        out.append(line)
+        if key == "persistentkeepalive":
+            seen_keepalive = True
+if not seen_keepalive:
+    for index, line in enumerate(out):
+        if line.strip().lower() == "[peer]":
+            out.insert(index + 1, "PersistentKeepalive = 25")
+            break
+open(target, "w", encoding="utf-8").write("\n".join(out).rstrip() + "\n")
+PY
+}
+
+warp_stop() {
+  local pid=""
+  if [ -f "$WARP_PID_FILE" ]; then
+    pid="$(cat "$WARP_PID_FILE" 2>/dev/null || true)"
+  fi
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  if [ -n "${WARP_PID:-}" ] && kill -0 "$WARP_PID" 2>/dev/null; then
+    kill -TERM "$WARP_PID" 2>/dev/null || true
+  fi
+  WARP_PID=""
+  rm -f "$WARP_PID_FILE"
+}
+
+warp_try_endpoint() {
+  local endpoint="$1" i
+  warp_write_runtime_profile "$endpoint" || return 1
+  cat > "$WARP_DIR/wireproxy.conf" <<EOF
+WGConfig = $WARP_DIR/runtime-profile.conf
+
+[http]
+BindAddress = 127.0.0.1:$WARP_PROXY_PORT
+
+[Resolve]
+# wgcf adds an IPv6 interface address, so wireproxy's "auto" strategy would
+# prefer AAAA records even though this container cannot route IPv6.
+ResolveStrategy = ipv4
+EOF
+  : > "$WARP_DIR/wireproxy.log"
+  ( cd "$WARP_DIR" && exec wireproxy -c wireproxy.conf ) >> "$WARP_DIR/wireproxy.log" 2>&1 &
+  WARP_PID=$!
+  echo "$WARP_PID" > "$WARP_PID_FILE"
+  for i in $(seq 1 10); do
+    if warp_proxy_healthy; then
+      return 0
+    fi
+    if ! kill -0 "$WARP_PID" 2>/dev/null; then
+      return 1
+    fi
+    sleep 1
+  done
+  return 1
 }
 
 setup_warp() {
-  local warp_dir="/tmp/midvox-warp"
-  local proxy_port="33211"
-  local attempt
-  mkdir -p "$warp_dir" || return 1
+  local attempt resolved endpoint
+  mkdir -p "$WARP_DIR" || return 1
   warp_note "setup_start"
+  warp_stop
+  rm -f "$WARP_PROXY_FILE"
 
-  (
-    cd "$warp_dir" || exit 1
-    if [ ! -s wgcf-profile.conf ]; then
-      # Registration is rate limited and sometimes returns a transient error,
-      # and a missing profile used to disable the only working egress for the
-      # rest of the boot.
+  if [ "${WARP_REFRESH_PROFILE:-0}" = "1" ]; then
+    rm -f "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/wgcf-account.toml"
+    warp_note "profile=refresh"
+  fi
+
+  warp_restore_profile || true
+  if [ ! -s "$WARP_DIR/wgcf-profile.conf" ]; then
+    # Registration is rate limited and sometimes returns a transient error.
+    (
+      cd "$WARP_DIR" || exit 1
       for attempt in 1 2 3; do
         if wgcf register --accept-tos; then
           warp_note "register=ok attempt=$attempt"
@@ -241,46 +405,75 @@ setup_warp() {
         warp_note "generate=failed"
         exit 1
       fi
-    else
-      warp_note "profile=reused"
-    fi
+    ) || return 1
+    warp_save_profile || true
+  else
+    warp_note "profile=reused"
+  fi
 
-    cat > wireproxy.conf <<EOF
-WGConfig = $warp_dir/wgcf-profile.conf
-
-[http]
-BindAddress = 127.0.0.1:$proxy_port
-EOF
-
-    exec wireproxy -c wireproxy.conf
-  ) > "$warp_dir/wireproxy.log" 2>&1 &
-  WARP_PID=$!
-  warp_note "wireproxy_started pid=$WARP_PID"
-
-  for i in $(seq 1 30); do
-    if python -c "import urllib.request; proxy='http://127.0.0.1:$proxy_port'; opener=urllib.request.build_opener(urllib.request.ProxyHandler({'https': proxy})); trace=opener.open('https://www.cloudflare.com/cdn-cgi/trace', timeout=8).read(); assert b'warp=on' in trace or b'warp=plus' in trace" >/dev/null 2>&1; then
-      export COBALT_PROXY_URL="http://127.0.0.1:$proxy_port"
-      warp_note "ready proxy_port=$proxy_port after=${i}s"
-      echo "WARP egress ready for downloads on 127.0.0.1:$proxy_port."
+  resolved="$(python -c 'import socket; print(socket.gethostbyname("engage.cloudflareclient.com"))' 2>/dev/null || true)"
+  for endpoint in ${resolved:+$resolved:2408} $WARP_ENDPOINTS; do
+    warp_note "try endpoint=$endpoint"
+    if warp_try_endpoint "$endpoint"; then
+      export COBALT_PROXY_URL="http://127.0.0.1:$WARP_PROXY_PORT"
+      echo "http://127.0.0.1:$WARP_PROXY_PORT" > "$WARP_PROXY_FILE"
+      warp_note "ready proxy_port=$WARP_PROXY_PORT endpoint=$endpoint"
+      echo "WARP egress ready for downloads on 127.0.0.1:$WARP_PROXY_PORT."
       return 0
     fi
-    if ! kill -0 "$WARP_PID" 2>/dev/null; then
-      warp_note "wireproxy_exited"
-      break
-    fi
-    sleep 1
+    warp_note "endpoint_failed=$endpoint"
+    while IFS= read -r line; do
+      warp_note "log: ${line:0:160}"
+    done < <(tail -n 3 "$WARP_DIR/wireproxy.log" 2>/dev/null)
+    warp_stop
   done
 
-  warp_note "failed after=${i}s"
-  while IFS= read -r line; do
-    warp_note "log: ${line:0:160}"
-  done < <(tail -n 5 "$warp_dir/wireproxy.log" 2>/dev/null)
-  echo "WARNING: WARP egress failed; downloads will use the direct IP." >&2
-  tail -n 20 "$warp_dir/wireproxy.log" 2>/dev/null || true
-  kill "$WARP_PID" 2>/dev/null || true
-  WARP_PID=""
   unset COBALT_PROXY_URL
+  rm -f "$WARP_PROXY_FILE"
+  warp_note "failed"
+  echo "WARNING: WARP egress failed; the watchdog will keep retrying." >&2
   return 1
+}
+
+# Keep the tunnel alive across Render's idle restarts and Cloudflare endpoint
+# changes. The bot reads the proxy file, so a restart here takes effect without
+# restarting the Python process.
+warp_supervisor() {
+  local misses=0
+  while true; do
+    sleep 20
+    if warp_proxy_healthy; then
+      if [ ! -f "$WARP_PROXY_FILE" ]; then
+        # The tunnel recovered (or was healthy through a transient failed
+        # check) without a restart; publish it again.
+        echo "http://127.0.0.1:$WARP_PROXY_PORT" > "$WARP_PROXY_FILE"
+        warp_note "watchdog=republished"
+      fi
+      # Refresh the mtime: the bot rejects a state file the supervisor has
+      # stopped confirming.
+      touch "$WARP_PROXY_FILE"
+      misses=0
+      continue
+    fi
+    # Withdraw the proxy immediately so new downloads skip a dead tunnel while
+    # the restart is being decided. A single miss is tolerated to avoid
+    # restarting a tunnel that is only briefly slow.
+    if [ -f "$WARP_PROXY_FILE" ]; then
+      rm -f "$WARP_PROXY_FILE"
+    fi
+    misses=$((misses + 1))
+    warp_note "watchdog=unhealthy miss=$misses"
+    if [ "$misses" -lt 2 ]; then
+      continue
+    fi
+    warp_note "watchdog=restart"
+    if setup_warp; then
+      warp_note "watchdog=recovered"
+      misses=0
+    else
+      sleep "$((misses > 6 ? 60 : misses * 10))"
+    fi
+  done
 }
 
 # A locally generated PoToken is bound to the egress that minted it. Keep the
@@ -290,16 +483,25 @@ EOF
 # "Read timed out" downloads.
 if [ "$LOGIN_ONLY" = "1" ]; then
   unset COBALT_PROXY_URL
+  rm -f "$WARP_PROXY_FILE"
   : > "$WARP_STATUS_FILE"
   warp_note "login_only"
   echo "Login-only mode: the login browser uses the host's direct egress."
 elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
   : > "$WARP_STATUS_FILE"
-  # One retry: a transient registration or tunnel failure must not leave the
-  # bot with only an egress YouTube bot-checks.
-  setup_warp || setup_warp || true
+  rm -f "$WARP_PROXY_FILE"
+  # The initial attempt is bounded (three endpoints); the supervisor keeps
+  # retrying after the bot is already online, so a failed boot does not turn
+  # into minutes of downtime.
+  setup_warp || true
+  (
+    warp_supervisor
+  ) >> "$ROOT/warp-supervisor.log" 2>&1 &
+  WARP_SUPERVISOR_PID=$!
+  warp_note "supervisor_started pid=$WARP_SUPERVISOR_PID"
 else
   unset COBALT_PROXY_URL
+  rm -f "$WARP_PROXY_FILE"
   : > "$WARP_STATUS_FILE"
   warp_note "disabled"
   echo "Downloads use the host's direct IP (set YTDLP_PROXY for a better egress)."
@@ -571,17 +773,24 @@ fi
 if [ -n "${WARP_PID:-}" ]; then
   echo "WARP PID: $WARP_PID"
 fi
+if [ -n "${WARP_SUPERVISOR_PID:-}" ]; then
+  echo "WARP supervisor PID: $WARP_SUPERVISOR_PID"
+fi
 
 # Keep the container attached to all top-level services and forward Railway's
 # termination signal to the remaining processes during a deploy.
 stop_services() {
   for pid in \
     "${COBALT_PID:-}" "${BOT_PID:-}" "${BUMP_PID:-}" \
-    "${DASHBOARD_PID:-}" "${YT_SESSION_PID:-}" "${YT_LOGIN_PID:-}" "${WARP_PID:-}"; do
+    "${DASHBOARD_PID:-}" "${YT_SESSION_PID:-}" "${YT_LOGIN_PID:-}" \
+    "${WARP_SUPERVISOR_PID:-}" "${WARP_PID:-}"; do
     if [ -n "$pid" ]; then
       kill -TERM "$pid" 2>/dev/null || true
     fi
   done
+  if [ -f "$WARP_PID_FILE" ]; then
+    kill -TERM "$(cat "$WARP_PID_FILE" 2>/dev/null)" 2>/dev/null || true
+  fi
   wait 2>/dev/null || true
 }
 trap 'stop_services; exit 0' TERM INT

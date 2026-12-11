@@ -16,9 +16,10 @@ WARP=1
 ```
 
 `WARP=1` matters: Render's datacenter IP is often challenged by YouTube and
-Instagram. MidVox now tries the direct IP first (with a PoToken minted on that
-same IP), then any proxy configured below, then WARP. The cheap direct route is
-no longer blocked by WARP's slow, changing exit IP.
+Instagram. For anonymous YouTube downloads MidVox tries WARP first because the
+direct Render IP receives "Sign in to confirm you're not a bot". Direct and any
+configured proxy stay as fallbacks. WARP is supervised and restarted if its
+tunnel stops passing traffic.
 
 ### Better egress (optional)
 
@@ -136,11 +137,17 @@ cookie route and downloads anonymously through WARP, which is the only egress
 YouTube serves formats to from a datacenter IP. Set `YTDLP_YOUTUBE_COOKIES=1`
 only on a larger instance.
 
-WARP is the critical egress here. `start.sh` registers it with retries, allows
-30 seconds for the tunnel, and retries the whole setup once. If
+WARP is the critical egress here, so `start.sh` supervises it instead of trying
+once at boot. The tunnel profile is saved in MongoDB (`warp_profiles`) and
+restored after a Render restart, so a cold start reuses the same WireGuard
+identity. The runtime profile pins an IPv4 Cloudflare endpoint and uses only
+IPv4 DNS, because this container has no usable IPv6 route. A watchdog checks the
+tunnel every 20 seconds and restarts it on failure; the bot reads the live proxy
+from `/tmp/midvox-warp-proxy.txt`, so a recovery needs no bot restart. If
 `runtime.warp_proxy` is `false`, read `runtime.warp_status` for the failing
-stage (`register=`, `generate=`, `wireproxy_exited`, or the last tunnel log
-lines).
+stage (`try endpoint=`, `register=`, `generate=`, `watchdog=`, or the last tunnel
+log lines). Set `WARP_REFRESH_PROFILE=1` once if a saved identity is no longer
+accepted, then remove it.
 
 - `Sign in to confirm you're not a bot` on the direct route is expected; the
   WARP route is tried first for anonymous YouTube downloads.

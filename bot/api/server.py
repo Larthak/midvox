@@ -107,12 +107,50 @@ def _memory_info():
     return info
 
 
+def _warp_proxy_info():
+    """Return the live WARP proxy published by start.sh's supervisor.
+
+    ``COBALT_PROXY_URL`` is only set when the tunnel came up during boot. The
+    supervisor can recover later, so the state file is authoritative.
+    """
+    env_proxy = (os.getenv("COBALT_PROXY_URL") or "").strip()
+    file_proxy = ""
+    age = None
+    try:
+        stat = os.stat("/tmp/midvox-warp-proxy.txt")
+        age = round(time.time() - stat.st_mtime, 1)
+        file_proxy = open(
+            "/tmp/midvox-warp-proxy.txt", encoding="utf-8"
+        ).read().strip()
+    except Exception:
+        pass
+    proxy = file_proxy or env_proxy
+    info = {
+        "warp_proxy": bool(proxy),
+        "warp_proxy_source": (
+            "file" if file_proxy else ("env" if env_proxy else "")
+        ),
+        "warp_proxy_age_s": age,
+    }
+    try:
+        pid = int(open(
+            "/tmp/midvox-warp/wireproxy.pid", encoding="utf-8"
+        ).read().strip())
+        os.kill(pid, 0)
+        info["warp_wireproxy_alive"] = True
+    except Exception:
+        info["warp_wireproxy_alive"] = False
+    return info
+
+
 def _warp_status():
     """Return the WARP setup outcome and the largest processes in the container."""
     info = {}
     try:
         status = open("/tmp/midvox-warp-status.txt", encoding="utf-8").read()
-        info["warp_status"] = status.strip()[-500:]
+        # The tail includes register/try/ready/watchdog events, which is what
+        # tells an operator whether the tunnel recovered after boot.
+        info["warp_status"] = status.strip()[-1500:]
     except Exception:
         info["warp_status"] = "unknown"
     processes = []
@@ -253,7 +291,7 @@ def create_app() -> FastAPI:
                 "low_memory": (os.getenv("MIDVOX_LOW_MEMORY") or "0").strip(),
                 "cobalt_disabled": (os.getenv("COBALT_DISABLED") or "0").strip(),
                 "cobalt_local": bool((os.getenv("COBALT_API_URL") or "").strip()),
-                "warp_proxy": bool((os.getenv("COBALT_PROXY_URL") or "").strip()),
+                **_warp_proxy_info(),
                 "ytdlp_proxy": bool(
                     (os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL") or "").strip()
                 ),
