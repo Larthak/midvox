@@ -85,7 +85,10 @@ export async function POST(req: NextRequest) {
   };
   if (typeof body.limit === "number") request.limit = body.limit;
   if (typeof body.budget === "number") request.budget = body.budget;
-  request.mode = body.mode === "download" ? "download" : "extract";
+  request.mode =
+    body.mode === "download" || body.mode === "history"
+      ? body.mode
+      : "extract";
   if (typeof body.cookies === "boolean") request.cookies = body.cookies;
   if (Array.isArray(body.clients)) {
     request.clients = body.clients
