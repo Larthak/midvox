@@ -225,7 +225,8 @@ warp_note() {
 }
 
 # A real request through the tunnel. A TCP connect is not enough: wireproxy
-# keeps listening while the WireGuard handshake is dead.
+# keeps listening while the WireGuard handshake is dead. The target is an IP so
+# a dead tunnel fails fast instead of waiting for DNS inside it.
 warp_proxy_healthy() {
   python - "$WARP_PROXY_PORT" <<'PY' >/dev/null 2>&1
 import sys
@@ -238,7 +239,7 @@ opener = urllib.request.build_opener(
 )
 try:
     trace = opener.open(
-        "https://www.cloudflare.com/cdn-cgi/trace", timeout=5
+        "https://1.1.1.1/cdn-cgi/trace", timeout=4
     ).read().decode("utf-8", "replace")
 except Exception:
     sys.exit(1)
@@ -363,7 +364,7 @@ EOF
   ( cd "$WARP_DIR" && exec wireproxy -c wireproxy.conf ) >> "$WARP_DIR/wireproxy.log" 2>&1 &
   WARP_PID=$!
   echo "$WARP_PID" > "$WARP_PID_FILE"
-  for i in $(seq 1 4); do
+  for i in $(seq 1 3); do
     if warp_proxy_healthy; then
       return 0
     fi
@@ -375,42 +376,29 @@ EOF
   return 1
 }
 
-setup_warp() {
-  local attempt resolved endpoint tried=""
-  mkdir -p "$WARP_DIR" || return 1
-  warp_note "setup_start"
-  warp_stop
-  rm -f "$WARP_PROXY_FILE"
-
-  if [ "${WARP_REFRESH_PROFILE:-0}" = "1" ]; then
-    rm -f "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/wgcf-account.toml"
-    warp_note "profile=refresh"
-  fi
-
-  warp_restore_profile || true
-  if [ ! -s "$WARP_DIR/wgcf-profile.conf" ]; then
+warp_register_profile() {
+  local attempt
+  (
+    cd "$WARP_DIR" || exit 1
     # Registration is rate limited and sometimes returns a transient error.
-    (
-      cd "$WARP_DIR" || exit 1
-      for attempt in 1 2 3; do
-        if wgcf register --accept-tos; then
-          warp_note "register=ok attempt=$attempt"
-          break
-        fi
-        warp_note "register=retry attempt=$attempt"
-        echo "WARP registration attempt $attempt failed; retrying." >&2
-        sleep $((attempt * 4))
-      done
-      if ! wgcf generate; then
-        warp_note "generate=failed"
-        exit 1
+    for attempt in 1 2 3; do
+      if wgcf register --accept-tos; then
+        warp_note "register=ok attempt=$attempt"
+        break
       fi
-    ) || return 1
-    warp_save_profile || true
-  else
-    warp_note "profile=reused"
-  fi
+      warp_note "register=retry attempt=$attempt"
+      echo "WARP registration attempt $attempt failed; retrying." >&2
+      sleep $((attempt * 4))
+    done
+    if ! wgcf generate; then
+      warp_note "generate=failed"
+      exit 1
+    fi
+  )
+}
 
+warp_try_all_endpoints() {
+  local endpoint resolved tried=""
   resolved="$(python -c 'import socket; print(socket.gethostbyname("engage.cloudflareclient.com"))' 2>/dev/null || true)"
   for endpoint in ${resolved:+$resolved:2408} $WARP_ENDPOINTS; do
     case " $tried " in
@@ -422,7 +410,6 @@ setup_warp() {
       export COBALT_PROXY_URL="http://127.0.0.1:$WARP_PROXY_PORT"
       echo "http://127.0.0.1:$WARP_PROXY_PORT" > "$WARP_PROXY_FILE"
       warp_note "ready proxy_port=$WARP_PROXY_PORT endpoint=$endpoint"
-      echo "WARP egress ready for downloads on 127.0.0.1:$WARP_PROXY_PORT."
       return 0
     fi
     warp_note "endpoint_failed=$endpoint"
@@ -431,6 +418,49 @@ setup_warp() {
     done < <(tail -n 3 "$WARP_DIR/wireproxy.log" 2>/dev/null)
     warp_stop
   done
+  return 1
+}
+
+setup_warp() {
+  local restored=0 force_new=0
+  mkdir -p "$WARP_DIR" || return 1
+  warp_note "setup_start"
+  warp_stop
+  rm -f "$WARP_PROXY_FILE"
+
+  if [ "${WARP_REFRESH_PROFILE:-0}" = "1" ]; then
+    force_new=1
+    rm -f "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/wgcf-account.toml"
+    warp_note "profile=refresh"
+  fi
+
+  if [ "$force_new" = "0" ] && warp_restore_profile; then
+    restored=1
+    warp_note "profile=reused"
+  fi
+  if [ ! -s "$WARP_DIR/wgcf-profile.conf" ]; then
+    warp_register_profile || return 1
+    warp_save_profile || true
+  fi
+
+  if warp_try_all_endpoints; then
+    echo "WARP egress ready for downloads on 127.0.0.1:$WARP_PROXY_PORT."
+    return 0
+  fi
+
+  # A saved identity can collide with the previous container during a deploy,
+  # or be retired by Cloudflare. Register a fresh device and try once more.
+  if [ "$restored" = "1" ]; then
+    warp_note "profile=retry_register"
+    rm -f "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/wgcf-account.toml"
+    if warp_register_profile; then
+      warp_save_profile || true
+      if warp_try_all_endpoints; then
+        echo "WARP egress ready for downloads on 127.0.0.1:$WARP_PROXY_PORT."
+        return 0
+      fi
+    fi
+  fi
 
   unset COBALT_PROXY_URL
   rm -f "$WARP_PROXY_FILE"
