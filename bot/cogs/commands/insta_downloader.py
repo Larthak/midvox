@@ -610,23 +610,22 @@ class InstaDownloader(commands.Cog):
                 seen.add(key)
                 attempts.append((label, options))
 
-        # yt-dlp egress, in order: the host's own IP, then any explicitly
-        # configured proxy, then WARP as a last resort. WARP is a shared
-        # Cloudflare tunnel with a changing exit IP, so making it the default
-        # is what caused the slow "Read timed out" downloads. A better IP can
-        # be supplied without code changes through YTDLP_PROXY (comma
-        # separated, http or socks).
+        # Anonymous Instagram and YouTube traffic from Render's datacenter IP
+        # is usually rejected, so a live WARP tunnel is tried first. It is
+        # skipped entirely when the supervisor says it is unhealthy, and the
+        # host's own IP plus any YTDLP_PROXY fallbacks remain available.
         def _proxy_list(value):
             return [entry.strip() for entry in (value or "").split(",") if entry.strip()]
 
-        egresses = [("direct", {})]
+        egresses = []
+        warp_proxy = _warp_proxy_url()
+        if warp_proxy:
+            egresses.append(("warp", {"proxy": warp_proxy}))
+        egresses.append(("direct", {}))
         for index, proxy in enumerate(_proxy_list(
             os.getenv("YTDLP_PROXY") or os.getenv("MEDIA_PROXY_URL")
         )):
             egresses.append((f"proxy{index + 1}", {"proxy": proxy}))
-        warp_proxy = _warp_proxy_url()
-        if warp_proxy:
-            egresses.append(("warp", {"proxy": warp_proxy}))
 
         if source == "youtube":
             # A signed-in YouTube request needs yt-dlp's JavaScript challenge

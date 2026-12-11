@@ -471,6 +471,13 @@ warp_supervisor() {
       warp_note "watchdog=recovered"
       misses=0
     else
+      if [ "$misses" -ge 10 ]; then
+        # A saved WARP identity can stop being accepted. Retire it once after
+        # a long outage so the next attempt registers a fresh device.
+        rm -f "$WARP_DIR/wgcf-profile.conf" "$WARP_DIR/wgcf-account.toml"
+        warp_note "watchdog=refresh_profile"
+        misses=0
+      fi
       sleep "$((misses > 6 ? 60 : misses * 10))"
     fi
   done
