@@ -168,6 +168,41 @@ async def media_diagnose(
     if payload.source not in ("youtube", "instagram"):
         raise HTTPException(status_code=400, detail="source must be youtube or instagram.")
 
+    if payload.mode == "history":
+        # Failure records are deleted as soon as a link succeeds, so this is
+        # the live list of links that currently fail, not a stale archive.
+        mongo = getattr(bot, "mongo", None)
+        if mongo is None:
+            return {
+                "ok": False,
+                "mode": "history",
+                "error": "MongoDB is unavailable",
+                "failures": [],
+            }
+        try:
+            documents = await mongo.media_download_failures.find({}).to_list(100)
+        except Exception as error:
+            return {
+                "ok": False,
+                "mode": "history",
+                "error": f"{type(error).__name__}: {error}",
+                "failures": [],
+            }
+        failures = [
+            {
+                "id": document.get("_id"),
+                "source": document.get("source"),
+                "reason": document.get("reason"),
+            }
+            for document in documents
+        ]
+        return {
+            "ok": True,
+            "mode": "history",
+            "count": len(failures),
+            "failures": failures,
+        }
+
     cog = bot.get_cog("InstaDownloader")
     if cog is None:
         raise HTTPException(status_code=503, detail="InstaDownloader cog is not loaded.")
