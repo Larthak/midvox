@@ -238,7 +238,7 @@ opener = urllib.request.build_opener(
 )
 try:
     trace = opener.open(
-        "https://www.cloudflare.com/cdn-cgi/trace", timeout=6
+        "https://www.cloudflare.com/cdn-cgi/trace", timeout=5
     ).read().decode("utf-8", "replace")
 except Exception:
     sys.exit(1)
@@ -363,7 +363,7 @@ EOF
   ( cd "$WARP_DIR" && exec wireproxy -c wireproxy.conf ) >> "$WARP_DIR/wireproxy.log" 2>&1 &
   WARP_PID=$!
   echo "$WARP_PID" > "$WARP_PID_FILE"
-  for i in $(seq 1 10); do
+  for i in $(seq 1 4); do
     if warp_proxy_healthy; then
       return 0
     fi
@@ -376,7 +376,7 @@ EOF
 }
 
 setup_warp() {
-  local attempt resolved endpoint
+  local attempt resolved endpoint tried=""
   mkdir -p "$WARP_DIR" || return 1
   warp_note "setup_start"
   warp_stop
@@ -413,6 +413,10 @@ setup_warp() {
 
   resolved="$(python -c 'import socket; print(socket.gethostbyname("engage.cloudflareclient.com"))' 2>/dev/null || true)"
   for endpoint in ${resolved:+$resolved:2408} $WARP_ENDPOINTS; do
+    case " $tried " in
+      *" $endpoint "*) continue ;;
+    esac
+    tried="$tried $endpoint"
     warp_note "try endpoint=$endpoint"
     if warp_try_endpoint "$endpoint"; then
       export COBALT_PROXY_URL="http://127.0.0.1:$WARP_PROXY_PORT"
@@ -441,36 +445,28 @@ setup_warp() {
 warp_supervisor() {
   local misses=0
   while true; do
-    sleep 20
-    if warp_proxy_healthy; then
-      if [ ! -f "$WARP_PROXY_FILE" ]; then
-        # The tunnel recovered (or was healthy through a transient failed
-        # check) without a restart; publish it again.
-        echo "http://127.0.0.1:$WARP_PROXY_PORT" > "$WARP_PROXY_FILE"
-        warp_note "watchdog=republished"
-      fi
-      # Refresh the mtime: the bot rejects a state file the supervisor has
-      # stopped confirming.
-      touch "$WARP_PROXY_FILE"
-      misses=0
-      continue
-    fi
-    # Withdraw the proxy immediately so new downloads skip a dead tunnel while
-    # the restart is being decided. A single miss is tolerated to avoid
-    # restarting a tunnel that is only briefly slow.
     if [ -f "$WARP_PROXY_FILE" ]; then
+      if warp_proxy_healthy; then
+        # Refresh the mtime: the bot rejects a state file the supervisor has
+        # stopped confirming.
+        touch "$WARP_PROXY_FILE"
+        misses=0
+        sleep 20
+        continue
+      fi
+      # Withdraw the proxy immediately so new downloads skip a dead tunnel.
       rm -f "$WARP_PROXY_FILE"
+      warp_note "watchdog=unhealthy"
     fi
-    misses=$((misses + 1))
-    warp_note "watchdog=unhealthy miss=$misses"
-    if [ "$misses" -lt 2 ]; then
-      continue
-    fi
-    warp_note "watchdog=restart"
+    # No published tunnel (or it just died): establish one now. On the first
+    # loop this runs alongside bot startup instead of delaying it.
+    warp_note "watchdog=start"
     if setup_warp; then
       warp_note "watchdog=recovered"
       misses=0
+      sleep 20
     else
+      misses=$((misses + 1))
       if [ "$misses" -ge 10 ]; then
         # A saved WARP identity can stop being accepted. Retire it once after
         # a long outage so the next attempt registers a fresh device.
@@ -497,10 +493,12 @@ if [ "$LOGIN_ONLY" = "1" ]; then
 elif [ "${COBALT_WARP:-${WARP:-0}}" = "1" ]; then
   : > "$WARP_STATUS_FILE"
   rm -f "$WARP_PROXY_FILE"
-  # The initial attempt is bounded (three endpoints); the supervisor keeps
-  # retrying after the bot is already online, so a failed boot does not turn
-  # into minutes of downtime.
-  setup_warp || true
+  # Low-memory deployments start the tunnel in the supervisor so a slow WARP
+  # handshake cannot delay the bot and dashboard. Larger instances keep the
+  # synchronous first attempt because Cobalt reads COBALT_PROXY_URL at boot.
+  if [ "$LOW_MEMORY" != "1" ]; then
+    setup_warp || true
+  fi
   (
     warp_supervisor
   ) >> "$ROOT/warp-supervisor.log" 2>&1 &
