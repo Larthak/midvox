@@ -225,6 +225,11 @@ async def media_diagnose(
             os.remove(path)
         except OSError:
             pass
+        try:
+            from cogs.commands.insta_downloader import _trim_process_memory
+            _trim_process_memory()
+        except Exception:
+            pass
     try:
         import yt_dlp
         version = getattr(

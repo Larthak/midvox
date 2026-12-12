@@ -169,6 +169,21 @@ def _js_runtime():
     return config
 
 
+def _trim_process_memory():
+    """Give freed download buffers back to the OS.
+
+    yt-dlp allocates large buffers during extraction. glibc keeps the freed
+    pages in its arenas, so the bot's RSS stays high even after Python no
+    longer needs them. On a 512 MB container that idle memory is the
+    difference between finishing a download and being OOM-killed.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 # Instagram downloads are bounded per route so a single rate-limited fallback
 # cannot hold the "Downloading…" status open for minutes. YouTube keeps its
 # longer budget because yt-dlp may need to mint a fresh PoToken.
@@ -1373,6 +1388,7 @@ class InstaDownloader(commands.Cog):
                     os.remove(file_path)
                 except Exception:
                     pass
+            _trim_process_memory()
 
 
 def setup(bot):
