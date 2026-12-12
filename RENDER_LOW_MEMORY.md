@@ -137,6 +137,14 @@ cookie route and downloads anonymously through WARP, which is the only egress
 YouTube serves formats to from a datacenter IP. Set `YTDLP_YOUTUBE_COOKIES=1`
 only on a larger instance.
 
+**Fast PoTokens.** The Rust `bgutil-pot` provider runs in its long-lived server
+mode behind the loopback adapter, which keeps the version handshake compatible
+with yt-dlp. The server keeps one initialised BotGuard VM and caches tokens, so
+only the first token after a boot pays the full challenge (about 15 seconds);
+later Shorts normally need a fast content-bound mint (about 1–2 seconds). The
+adapter primes the provider at boot, after WARP publishes its proxy in
+low-memory mode.
+
 WARP is the critical egress here, so `start.sh` supervises it instead of trying
 once at boot. The tunnel profile is saved in MongoDB (`warp_profiles`) and
 restored after a Render restart, so a cold start reuses the same WireGuard

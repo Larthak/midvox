@@ -42,7 +42,7 @@ class YouTubeSessionServerTests(unittest.TestCase):
     def test_tokens_are_cached_per_content_binding(self):
         now = int(SERVER.time.time())
 
-        def generate(binding, proxy):
+        def generate(binding, proxy, request_data=None):
             return {"poToken": binding or "default", "updated": now}
 
         with patch.object(SERVER, "_generate", side_effect=generate) as mint:
@@ -88,14 +88,56 @@ class YouTubeSessionServerTests(unittest.TestCase):
             proxy,
         )
 
+    def test_server_mode_forwards_only_the_provider_schema(self):
+        with patch.object(SERVER, "_server_ready", True), \
+             patch.object(
+                 SERVER, "_provider_post",
+                 return_value={"poToken": "token", "contentBinding": "video"},
+             ) as post, patch.object(SERVER, "_generate_cli") as fallback:
+            result = SERVER._generate(
+                "video",
+                "http://127.0.0.1:33211",
+                {"content_binding": "video", "proxy": None, "future_field": 1},
+            )
+        payload = post.call_args.args[0]
+        self.assertNotIn("future_field", payload)
+        self.assertEqual(payload["content_binding"], "video")
+        self.assertEqual(payload["proxy"], "http://127.0.0.1:33211")
+        self.assertEqual(result["poToken"], "token")
+        fallback.assert_not_called()
+
+    def test_server_mode_lets_the_provider_pick_visitor_data_for_cobalt(self):
+        # Cobalt sends no binding, so the provider must mint its own visitor
+        # data instead of a token bound to an empty string.
+        with patch.object(SERVER, "_server_ready", True), \
+             patch.object(
+                 SERVER, "_provider_post",
+                 return_value={"poToken": "token", "contentBinding": "visitor"},
+             ) as post:
+            result = SERVER._generate("", "http://127.0.0.1:33211", {})
+        payload = post.call_args.args[0]
+        self.assertNotIn("content_binding", payload)
+        self.assertEqual(result["contentBinding"], "visitor")
+
+    def test_server_failure_falls_back_to_a_one_shot_mint(self):
+        with patch.object(SERVER, "_server_ready", True), \
+             patch.object(SERVER, "_provider_post", side_effect=OSError("down")), \
+             patch.object(
+                 SERVER, "_generate_cli", return_value={"poToken": "cli"},
+             ) as fallback:
+            result = SERVER._generate("video", "", {})
+        self.assertEqual(result["poToken"], "cli")
+        fallback.assert_called_once_with("video", "")
+        self.assertFalse(SERVER._server_ready)
+
     def test_serve_from_request_passes_the_egress_to_the_minter(self):
         handler = object.__new__(SERVER.Handler)
+        body = {"content_binding": "video", "proxy": None}
         with patch.object(
-            handler, "_body",
-            return_value={"content_binding": "video", "proxy": None},
+            handler, "_body", return_value=body,
         ), patch.object(handler, "_serve") as serve:
             handler._serve_from_request(False)
-        serve.assert_called_once_with(False, "video", "")
+        serve.assert_called_once_with(False, "video", "", body)
 
 
 if __name__ == "__main__":

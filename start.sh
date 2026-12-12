@@ -568,8 +568,8 @@ echo "Starting local YouTube session generator on port $YT_SESSION_PORT..."
   # adapter mints a token on that exact egress. Keep this process off any
   # inherited HTTP proxy so a direct request cannot be silently rerouted.
   unset HTTP_PROXY HTTPS_PROXY GLOBAL_AGENT_HTTP_PROXY
-  # The Rust minter runs on demand and exits after renewal. Only this small
-  # adapter remains resident, leaving memory available for Cobalt downloads.
+  # The adapter runs the Rust minter in its long-lived server mode, which
+  # keeps one BotGuard VM ready and makes new tokens fast.
   COBALT_PROXY_URL="${COBALT_PROXY_URL:-}" \
     python server.py 2>&1 | tee "$ROOT/yt-session.log"
   generator_exit=${PIPESTATUS[0]}
